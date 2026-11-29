@@ -1,0 +1,8 @@
+.dart_tool/
+build/
+coverage/
+*.iml
+.idea/
+
+# A package does not pin its dependencies for the projects that use it.
+pubspec.lock

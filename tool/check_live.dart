@@ -1,0 +1,219 @@
+// Generates code for the notes fixture from a real PostgreSQL catalog, calls the generated
+// RPCs over PostgREST, and checks every response against the same contract:
+//
+//   dart run tool/check_live.dart [--engine=docker|kiri|podman]
+//
+// The stack is removed afterwards, also after a failure.
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:pg_dart_contract/pg_dart_contract.dart';
+
+const _options = ContractOptions(
+  schema: 'notes_api',
+  callerRole: 'notes_guest',
+  rpcClass: 'NotesRpc',
+);
+
+final _root = File.fromUri(Platform.script).parent.parent;
+
+Future<void> main(List<String> args) async {
+  var engine = 'docker';
+  for (final arg in args) {
+    if (!RegExp(r'^--engine=(docker|kiri|podman)$').hasMatch(arg)) {
+      stderr.writeln(
+        'Usage: dart run tool/check_live.dart [--engine=docker|kiri|podman]',
+      );
+      exitCode = 64;
+      return;
+    }
+    engine = arg.substring('--engine='.length);
+  }
+  final stack = _Stack(engine);
+  final temp = await Directory.systemTemp.createTemp('contract-live-');
+  try {
+    await _check(stack, temp);
+  } on FormatException catch (error) {
+    stderr.writeln(error.message);
+    exitCode = 1;
+  } on StateError catch (error) {
+    stderr.writeln(error.message);
+    exitCode = 1;
+  } on ProcessException catch (error) {
+    stderr.writeln('Could not start ${error.executable}: ${error.message}');
+    exitCode = 1;
+  } finally {
+    await stack.remove();
+    await temp.delete(recursive: true);
+  }
+}
+
+Future<void> _check(_Stack stack, Directory temp) async {
+  await stack.compose(['up', '-d', '--wait', 'db']);
+  await stack.sql(
+    'postgres',
+    "create role authenticator login noinherit password '${stack.apiPassword}'",
+  );
+  await stack.sql('postgres', 'create database notes');
+  await stack.sql('notes', await _fixture('setup.sql'));
+
+  final metadata = _json(
+    await stack.sql('notes', catalogSnapshotSql(_options)),
+  );
+  final snapshot = mergeSnapshot([
+    metadata,
+    _json(await _fixture('responses.json')),
+  ]);
+  _checkCatalog(metadata);
+  final generated = generateDartContract(snapshot, _options);
+  if (RegExp('private_?note', caseSensitive: false).hasMatch(generated)) {
+    throw StateError('The generated API exposed an ungranted RPC.');
+  }
+
+  await stack.compose(['up', '-d', '--wait', 'api']);
+  final address = await stack.compose(['port', 'api', '3000']);
+  final probe = File('${temp.path}/probe.dart');
+  await probe.writeAsString(
+    "import 'dart:io';\nimport 'dart:convert';\n$generated\n${await _fixture('live_probe.txt')}\n",
+  );
+  final result = await Process.run(Platform.resolvedExecutable, [
+    probe.path,
+    'http://$address',
+  ]);
+  if (result.exitCode != 0) {
+    throw StateError('${result.stderr}${result.stdout}');
+  }
+
+  final calls = (jsonDecode(result.stdout as String) as List)
+      .cast<Map<String, dynamic>>();
+  final contract = DbContract.fromJson(encodeSnapshot(snapshot), _options);
+  contract.validateRequest(
+    'note_image',
+    contract.queryArguments('note_image', {'p_id': '7', 'p_digest': '12'}),
+  );
+  final exercised = <String>{};
+  for (final call in calls) {
+    final rpc = call['rpc'] as String;
+    final request = call['request'] as Map<String, dynamic>;
+    contract.validateRequest(rpc, request);
+    if (contract.validateResponse(rpc, request, call['response'])
+        case final String name) {
+      exercised.add(name);
+    }
+  }
+  final missed = contract.declaredResponses.difference(exercised);
+  if (missed.isNotEmpty) {
+    throw StateError(
+      'No live response was validated for ${missed.join(', ')}.',
+    );
+  }
+  stdout.writeln(
+    'Generated and validated ${calls.length} calls across ${exercised.length} live RPCs.',
+  );
+}
+
+/// What only a real catalog can show about the arguments of a function.
+void _checkCatalog(Map<String, dynamic> metadata) {
+  final rpcs = {
+    for (final rpc
+        in (metadata['rpcs'] as Map).values.cast<Map<String, dynamic>>())
+      rpc['name'] as String: rpc,
+  };
+  void expect(String rpc, bool condition, String message) {
+    if (!condition) throw StateError('$message: ${rpcs[rpc]}');
+  }
+
+  List<Map<String, dynamic>> parameters(String rpc) =>
+      (rpcs[rpc]!['parameters'] as List).cast<Map<String, dynamic>>();
+  expect(
+    'note_count',
+    parameters('note_count')
+            .map((p) => '${p['name']} ${p['required']}')
+            .join(', ') ==
+        'p_open true, p_max false',
+    'The catalog included an OUT parameter or dropped an input default',
+  );
+  expect(
+    'variadic_note',
+    parameters('variadic_note').single['variadic'] == true,
+    'The catalog did not mark a VARIADIC argument',
+  );
+  expect(
+    'note_image',
+    rpcs['note_image']!['mediaType'] == 'image/png' &&
+        !rpcs['note_count']!.containsKey('mediaType'),
+    'The catalog did not mark the media type function',
+  );
+}
+
+Map<String, dynamic> _json(String source) =>
+    jsonDecode(source) as Map<String, dynamic>;
+
+Future<String> _fixture(String name) =>
+    File('${_root.path}/test/fixtures/notes/$name').readAsString();
+
+final class _Stack {
+  _Stack(this.engine);
+
+  final String engine;
+  final apiPassword = _password();
+  late final _project = 'contract-live-${_password().substring(0, 16)}';
+  late final _environment = {
+    'CONTRACT_DB_PASSWORD': _password(),
+    'CONTRACT_API_PASSWORD': apiPassword,
+  };
+
+  static String _password() {
+    final random = Random.secure();
+    return List.generate(
+      32,
+      (_) => random.nextInt(16).toRadixString(16),
+    ).join();
+  }
+
+  Future<String> compose(List<String> args) async {
+    final result = await Process.run(
+      engine,
+      ['compose', '-f', '${_root.path}/compose.yaml', '-p', _project, ...args],
+      environment: _environment,
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    );
+    if (result.exitCode != 0) {
+      throw StateError(
+        '$engine compose ${args.first} failed:\n${result.stderr}',
+      );
+    }
+    return (result.stdout as String).trim();
+  }
+
+  Future<String> sql(String database, String statements) => compose([
+    'exec',
+    '-T',
+    'db',
+    'psql',
+    '-X',
+    '-q',
+    '-A',
+    '-t',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-U',
+    'postgres',
+    '-d',
+    database,
+    '-c',
+    statements,
+  ]);
+
+  Future<void> remove() async {
+    try {
+      await compose(['down', '--volumes']);
+    } on Exception catch (error) {
+      stderr.writeln('Could not remove $_project: $error');
+    } on StateError catch (error) {
+      stderr.writeln('Could not remove $_project: ${error.message}');
+    }
+  }
+}

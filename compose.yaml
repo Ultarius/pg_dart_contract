@@ -1,0 +1,36 @@
+# Disposable PostgreSQL and PostgREST for tool/check_live.dart, which sets the passwords
+# and removes the stack afterwards.
+services:
+  db:
+    image: postgres:19.0-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241
+    environment:
+      POSTGRES_PASSWORD: ${CONTRACT_DB_PASSWORD:?Run dart run tool/check_live.dart}
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      # Over TCP, because the image starts a socket-only server while it initializes.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  api:
+    image: postgrest/postgrest:v16.6
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${CONTRACT_API_PASSWORD:?Run dart run tool/check_live.dart}@db:5432/notes
+      PGRST_DB_SCHEMAS: notes_api
+      PGRST_DB_ANON_ROLE: notes_guest
+      PGRST_SERVER_PORT: 3000
+      PGRST_OPENAPI_MODE: disabled
+      PGRST_ADMIN_SERVER_HOST: 127.0.0.1
+      PGRST_ADMIN_SERVER_PORT: 3001
+    ports:
+      - "127.0.0.1::3000"
+    healthcheck:
+      test: ["CMD", "postgrest", "--ready"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      db:
+        condition: service_healthy

@@ -1,0 +1,109 @@
+{
+  "responses": {
+    "list_notes": "NotesRows",
+    "note_count": "NoteCount",
+    "note_titles": "NoteTitles",
+    "optional_integer": "OptionalInteger",
+    "touch_notes": "EmptyResponse",
+    "typed_arguments": "TypedArguments"
+  },
+  "schemas": {
+    "NotesRows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Note"
+      },
+      "definitions": {
+        "Note": {
+          "type": "object",
+          "required": [
+            "class",
+            "detail",
+            "title"
+          ],
+          "properties": {
+            "class": {
+              "type": "integer"
+            },
+            "detail": {
+              "type": "object",
+              "required": [
+                "rating"
+              ],
+              "properties": {
+                "rating": {
+                  "type": "number"
+                },
+                "flag": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "status-code": {
+              "type": "string",
+              "enum": [
+                "in-progress",
+                "default"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "NoteCount": {
+      "type": "object",
+      "required": [
+        "counted"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "counted": {
+          "type": "integer"
+        }
+      }
+    },
+    "NoteTitles": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "OptionalInteger": {
+      "type": ["integer", "null"]
+    },
+    "EmptyResponse": {
+      "type": "null"
+    },
+    "TypedArguments": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["day", "instant", "local", "mood", "tags", "days", "moods", "flags", "until", "later", "next", "numbers", "label"],
+      "properties": {
+        "day": {"$ref": "#/$defs/Day"},
+        "instant": {"type": "string"},
+        "local": {"type": "string"},
+        "mood": {"$ref": "#/$defs/State"},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "days": {"type": "array", "items": {"$ref": "#/$defs/Day"}},
+        "moods": {"type": "array", "items": {"$ref": "#/$defs/State"}},
+        "flags": {"type": "array", "items": {"$ref": "#/$defs/Note"}},
+        "until": {"anyOf": [{"$ref": "#/$defs/Day"}, {"type": "null"}]},
+        "later": {"type": "boolean"},
+        "next": {"type": ["string", "null"], "enum": ["calm", "in-progress", "DONE", null]},
+        "numbers": {"type": "array", "items": {"type": "integer"}},
+        "label": {"type": ["string", "number"]}
+      },
+      "$defs": {
+        "Day": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+        "State": {"type": "string", "enum": ["calm", "in-progress", "DONE"]},
+        "Note": {"type": "object", "additionalProperties": false, "required": ["on"], "properties": {"on": {"type": "boolean"}}}
+      }
+    }
+  }
+}

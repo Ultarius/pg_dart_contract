@@ -1,0 +1,101 @@
+Future<void> main(List<String> args) async {
+  final http = HttpClient();
+  final calls = <Map<String, Object?>>[];
+  Future<Object?> call(RpcCall rpc) async {
+    final request = await http.postUrl(Uri.parse('${args.single}/rpc/${rpc.name}'));
+    request.headers.contentType = ContentType.json;
+    request.write(jsonEncode(rpc.body));
+    final response = await request.close();
+    final body = await utf8.decoder.bind(response).join();
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw StateError('${rpc.name} returned ${response.statusCode}: $body');
+    }
+    final result = body.isEmpty ? null : jsonDecode(body);
+    calls.add({'rpc': rpc.name, 'request': rpc.body, 'response': result});
+    return result;
+  }
+
+  try {
+    final notes = await call(NotesRpc.listNotes());
+    final counted = await call(NotesRpc.noteCount(open: true));
+    final omitted = await call(NotesRpc.optionalInteger());
+    final explicitNull = await call(NotesRpc.optionalInteger(value: const RpcArgument<int>(null)));
+    final explicitValue = await call(NotesRpc.optionalInteger(value: const RpcArgument(4)));
+    final titles = await call(NotesRpc.noteTitles());
+    final empty = await call(NotesRpc.touchNotes());
+    final plain = TypedArguments.fromJson(await call(NotesRpc.typedArguments(
+      day: '2026-10-25',
+      at: DateTime.parse('2026-10-25T02:30:00.123456+01:00'),
+      local: '2026-10-25 02:30:00',
+      mood: Mood.inProgress,
+      tags: const ['a', 'b,c', '"quoted"'],
+      days: const ['2026-02-28', '2026-03-01'],
+      moods: const [Mood.done, Mood.calm],
+      flags: const [{'on': true}],
+    )) as Map<String, dynamic>);
+    final supplied = TypedArguments.fromJson(await call(NotesRpc.typedArguments(
+      day: '2026-01-01',
+      at: DateTime(2026, 7, 1, 12),
+      local: '2026-07-01T12:00',
+      mood: Mood.calm,
+      tags: const [],
+      days: const [],
+      moods: const [],
+      flags: const [],
+      until: const RpcArgument('2026-12-31'),
+      later: RpcArgument(DateTime.utc(2026)),
+      next: const RpcArgument<Mood>(null),
+      numbers: const RpcArgument([1, 2]),
+    )) as Map<String, dynamic>);
+    final expectedInstant = DateTime(2026, 7, 1, 12).toUtc().toIso8601String().replaceAll('T', ' ').replaceAll('Z', '000');
+    if (plain.day != '2026-10-25' || plain.instant != '2026-10-25 01:30:00.123456' ||
+        plain.local != '2026-10-25 02:30:00' || plain.mood != State.inProgress ||
+        plain.tags.join('|') != 'a|b,c|"quoted"' || plain.days.last != '2026-03-01' ||
+        plain.moods.first != State.done || plain.flags.single.onValue != true ||
+        plain.until != null || plain.later || plain.next != TypedArgumentsNext.calm ||
+        plain.numbers.isNotEmpty || plain.label != 'seven') {
+      throw StateError('A typed argument changed on the way to PostgreSQL: ${plain.toJson()}');
+    }
+    if (supplied.instant != expectedInstant || supplied.local != '2026-07-01 12:00:00' ||
+        supplied.until != '2026-12-31' || !supplied.later || supplied.next != null ||
+        supplied.numbers.join(',') != '1,2' || supplied.label != 7 || supplied.tags.isNotEmpty) {
+      throw StateError('An optional typed argument was lost: ${supplied.toJson()}');
+    }
+    final image = NotesRpc.noteImage(id: 7, digest: '12');
+    final request = await http.getUrl(Uri.parse('${args.single}/rpc/${image.name}').replace(
+      queryParameters: image.body.map((key, value) => MapEntry(key, '$value')),
+    ));
+    request.headers.set(HttpHeaders.acceptHeader, 'image/png');
+    final response = await request.close();
+    final bytes = await response.expand((chunk) => chunk).toList();
+    if (response.statusCode != 200 || '$bytes' != '[137, 80, 78, 71, 255, 0]') {
+      throw StateError('The image was not served as bytes: ${response.statusCode} $bytes');
+    }
+    final rows = decodeNotesRows(notes);
+    final note = rows.single;
+    final roundTrip = note.toJson();
+    if (note.classValue != 1 || note.title != null || note.detail.rating != 4.5 ||
+        note.detail.flag != true || note.statusCode?.wireValue != 'in-progress' ||
+        roundTrip['status-code'] != 'in-progress' || roundTrip['extra'] != 'retained') {
+      throw StateError('Generated note lost typed or additional fields');
+    }
+    if (NoteCount.fromJson(counted as Map<String, dynamic>).counted != 9) {
+      throw StateError('OUT parameter or SQL default was not respected');
+    }
+    if (decodeOptionalInteger(omitted) != 9 ||
+        decodeOptionalInteger(explicitNull) != null ||
+        decodeOptionalInteger(explicitValue) != 4) {
+      throw StateError('The default, explicit SQL NULL, or supplied integer was lost');
+    }
+    if (decodeNoteTitles(titles).single != 'Demo note') {
+      throw StateError('SETOF return was not decoded as an array');
+    }
+    decodeEmptyResponse(empty);
+    print(jsonEncode(calls));
+  } catch (_) {
+    stderr.writeln(jsonEncode(calls));
+    rethrow;
+  } finally {
+    http.close(force: true);
+  }
+}
