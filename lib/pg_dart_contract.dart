@@ -4,7 +4,7 @@ export 'src/adapters.dart';
 export 'src/behaviour.dart';
 export 'src/coverage.dart' show contractGaps, syncCoverageFile;
 export 'src/operations.dart' show Operation, readOperations;
-export 'src/traits.dart' show Confirms, Repeat, Traits, readTraits;
+export 'src/traits.dart' show Confirms, Repeat, Traits, readActors, readTraits;
 export 'src/snapshot.dart';
 export 'src/validation.dart';
 export 'src/transport.dart';

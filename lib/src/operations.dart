@@ -7,6 +7,7 @@ final class Operation {
     required this.rpc,
     this.action,
     this.input,
+    this.arguments = const [],
     this.dispatcher,
     this.errors,
     this.traits,
@@ -17,6 +18,9 @@ final class Operation {
 
   /// The JSON Schema of an action's input. An RPC has SQL arguments instead.
   final Object? input;
+
+  /// The names of the SQL arguments of its RPC.
+  final List<String> arguments;
   final DispatcherOptions? dispatcher;
 
   /// The errors it may answer with beside the common ones, or null when undeclared.
@@ -62,21 +66,31 @@ List<Operation> readOperations(Json contract, ContractOptions options) {
     }
   }
   return [
-    for (final rpc in rpcs.keys)
+    for (final MapEntry(key: rpc, value: definition) in rpcs.entries)
       if (dispatchers[rpc] case final dispatcher?)
         for (final entry in dispatcherActions(contract, dispatcher).entries)
           Operation(
             rpc: rpc,
             action: entry.key,
             input: (entry.value as Json)['schema'],
+            arguments: _arguments(definition),
             dispatcher: dispatcher,
             errors: _errors(contract, '$rpc.${entry.key}', entry.value as Json),
             traits: entry.value['traits'],
           )
       else
-        Operation(rpc: rpc, errors: _errors(contract, rpc, const {})),
+        Operation(
+          rpc: rpc,
+          arguments: _arguments(definition),
+          errors: _errors(contract, rpc, const {}),
+        ),
   ]..sort((a, b) => a.id.compareTo(b.id));
 }
+
+List<String> _arguments(Json rpc) => [
+  for (final parameter in (rpc['parameters'] as List).cast<Json>())
+    ?parameter['name'] as String?,
+];
 
 List<String>? _errors(Json contract, String id, Json action) {
   final declared = (contract['operationErrors'] as Json?)?[id];

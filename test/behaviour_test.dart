@@ -66,8 +66,10 @@ Map<String, dynamic> _contract([
   return contract;
 }
 
+enum _Actor { anonymous, viewer, clerk }
+
 /// A small API that can have one fault.
-class _Shop implements BehaviourDriver {
+class _Shop implements BehaviourDriver<_Actor> {
   _Shop([this.fault]);
 
   final String? fault;
@@ -89,13 +91,26 @@ class _Shop implements BehaviourDriver {
       (status: status, body: {'hint': error});
 
   @override
+  Future<String?> credentials(_Actor actor) async => switch (actor) {
+    _Actor.anonymous => fault == 'anonymous has credentials' ? 'x' : null,
+    _Actor.viewer => switch (fault) {
+      'a viewer has no credentials' => null,
+      'a viewer borrows credentials' => 'clerk',
+      'the credentials of a viewer expired' => 'expired',
+      _ => 'viewer',
+    },
+    _Actor.clerk => 'clerk',
+  };
+
+  @override
   Future<CallResult> call(
-    String actor,
+    String? credentials,
     String rpc,
     Map<String, dynamic> body,
   ) async {
     const ok = (status: 200, body: <String, dynamic>{});
-    if (actor == 'anonymous') return _refuse(401, 'sign_in');
+    final actor = credentials;
+    if (actor != 'viewer' && actor != 'clerk') return _refuse(401, 'sign_in');
     if (rpc == 'read') return ok;
     if (actor == 'viewer') {
       if (fault == 'a viewer writes') confirmed++;
@@ -160,6 +175,25 @@ class _Shop implements BehaviourDriver {
   };
 }
 
+/// Signs in for every call, which writes a session.
+class _SigningInShop extends _Shop {
+  _SigningInShop([super.fault]);
+
+  var sessions = 0;
+
+  @override
+  Future<Object?> state(String operation, Map<String, dynamic> input) async => {
+    ...await super.state(operation, input) as Map,
+    'sessions': sessions,
+  };
+
+  @override
+  Future<String?> credentials(_Actor actor) {
+    if (actor != _Actor.anonymous) sessions++;
+    return super.credentials(actor);
+  }
+}
+
 Future<Map<String, String>> _failures(
   _Shop shop, {
   Map<String, dynamic>? contract,
@@ -169,6 +203,8 @@ Future<Map<String, String>> _failures(
   for (final check in behaviourChecks(
     contract ?? _contract(),
     _options,
+    actors: _Actor.values,
+    named: (actor) => actor.name,
     driver: shop,
     fixtures: fixtures ?? shop.fixtures,
   )) {
@@ -190,6 +226,8 @@ void main() {
         behaviourChecks(
           _contract(),
           _options,
+          actors: _Actor.values,
+          named: (actor) => actor.name,
           driver: shop,
           fixtures: shop.fixtures,
         ).map((check) => check.name),
@@ -255,6 +293,32 @@ void main() {
       );
     });
 
+    for (final (fault, message) in [
+      ('a viewer has no credentials', 'has no credentials for viewer'),
+      ('a viewer borrows credentials', 'same credentials for viewer and clerk'),
+      (
+        'the credentials of a viewer expired',
+        'did not accept the credentials of viewer',
+      ),
+      ('anonymous has credentials', 'should have no credentials for anonymous'),
+    ]) {
+      // Each of these would otherwise look like a refusal.
+      test(fault, () async {
+        final failures = await _failures(_Shop(fault));
+        final actor = fault.startsWith('anonymous') ? 'anonymous' : 'viewer';
+        expect(failures['pay: $actor is refused'], contains(message));
+        expect(failures['confirm: $actor is refused'], contains(message));
+      });
+    }
+
+    test('a viewer writes, also when signing in does', () async {
+      expect(await _failures(_SigningInShop()), isEmpty);
+      expect(
+        (await _failures(_SigningInShop('a viewer writes'))).keys,
+        containsAll(['pay: viewer is refused', 'confirm: viewer is refused']),
+      );
+    });
+
     test('it crashes', () async {
       final failures = await _failures(_Shop('it crashes'));
       expect(
@@ -264,6 +328,133 @@ void main() {
       // A crash is not a refusal either.
       expect(failures, contains('confirm: it needs the token of that preview'));
     });
+  });
+
+  test('the checks need every actor of the contract', () {
+    for (final actors in [
+      [_Actor.anonymous, _Actor.viewer],
+      [..._Actor.values, _Actor.clerk],
+    ]) {
+      expect(
+        () => behaviourChecks(
+          _contract(),
+          _options,
+          actors: actors,
+          named: (actor) => actor.name,
+          driver: _Shop(),
+          fixtures: _Shop().fixtures,
+        ),
+        throwsFormatException,
+      );
+    }
+  });
+
+  group('roles of the database', () {
+    Map<String, dynamic> declared(
+      List<Object?>? roles, [
+      List<String>? values,
+    ]) => _contract((c) {
+      c['databaseRoles'] = roles;
+      c['responses'] = {'read': 'Session'};
+      c['schemas'] = {
+        'Session': {
+          'type': 'object',
+          'required': ['role'],
+          'properties': {
+            'role': {r'$ref': '#/definitions/ShopRole'},
+          },
+          'definitions': {
+            'ShopRole': {
+              'type': 'string',
+              'enum': values ?? ['viewer', 'clerk'],
+            },
+          },
+        },
+      };
+      c['roleFields'] = ['Session.role'];
+    });
+
+    test('match the actors beside the one without a role', () {
+      const options = ContractOptions(
+        schema: 'shop',
+        callerRole: 'web',
+        errors: ErrorOptions(enumName: 'ShopError'),
+        actorEnum: 'ShopActor',
+      );
+      final generated = generateDartContract(
+        declared(['clerk', 'viewer']),
+        options,
+      );
+      expect(
+        generated,
+        contains('enum ShopActor {\n  anonymous, viewer, clerk;'),
+      );
+      expect(generated, contains('enum ShopRole {\n  viewer, clerk;'));
+    });
+
+    test('are found through references, as in the response', () {
+      for (final reference in ['definitions', r'$defs']) {
+        final contract = declared(['clerk', 'viewer']);
+        final session = contract['schemas']['Session'] as Map<String, dynamic>;
+        session[reference] = {
+          'ShopRole': session.remove('definitions')['ShopRole'],
+          'alias': {r'$ref': '#/$reference/a~1b~0c'},
+          'a/b~c': {r'$ref': '#/$reference/ShopRole'},
+        };
+        session['properties']['role'] = {r'$ref': '#/$reference/alias'};
+        expect(
+          generateDartContract(contract, _options),
+          contains('final ShopRole role;'),
+        );
+      }
+    });
+
+    for (final (name, contract, message) in [
+      (
+        'a field that only refers to itself',
+        _contract((c) {
+          c.addAll(declared(['clerk', 'viewer']));
+          c['schemas']['Session']['definitions']['ShopRole'] = {
+            r'$ref': '#/definitions/ShopRole',
+          };
+        }),
+        'no listed values',
+      ),
+      (
+        'a constraint that cannot be read',
+        _contract((c) {
+          c['databaseRoles'] = {
+            'unsupported': ["CHECK ((role <> 'x'::text))"],
+          };
+        }),
+        "cannot be read from CHECK ((role <> 'x'::text))",
+      ),
+      (
+        'a role nobody tests',
+        declared(['auditor', 'clerk', 'viewer']),
+        'No actor is declared for role auditor',
+      ),
+      ('two actors without a role', declared(['clerk']), 'anonymous, viewer'),
+      (
+        'a response with other roles',
+        declared(['clerk', 'viewer'], ['viewer', 'owner']),
+        'Session.role allows viewer, owner, and the database clerk, viewer',
+      ),
+      ('no roles at all', declared(null), 'publishes no roles'),
+    ]) {
+      test('refuse $name', () {
+        expect(
+          () => generateDartContract(contract, _options),
+          throwsA(
+            isA<FormatException>().having(
+              (error) => error.message,
+              'message',
+              contains(message),
+            ),
+          ),
+        );
+      });
+    }
   });
 
   group('a missing fixture fails:', () {
@@ -293,6 +484,38 @@ void main() {
         (f) => BehaviourFixture(f.input, vary: (input) => {...input}),
       );
       expect(failures.values.single, contains('changes something else'));
+    });
+    test('the key of a repeated call', () async {
+      for (final input in [
+        {'amount': '10'},
+        {'key': null, 'amount': '10'},
+      ]) {
+        final shop = _Shop();
+        final check = behaviourChecks(
+          _contract(),
+          _options,
+          actors: _Actor.values,
+          named: (actor) => actor.name,
+          driver: shop,
+          fixtures: {
+            ...shop.fixtures,
+            'pay': BehaviourFixture(
+              () async => input,
+              vary: (input) => {...input, 'amount': '20'},
+            ),
+          },
+        ).singleWhere((check) => check.name.contains('pay: its key'));
+        await expectLater(
+          check.run(),
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              contains('needs a fixture with key'),
+            ),
+          ),
+        );
+      }
     });
     test('the change that outdates a preview', () async {
       final failures = await without(
@@ -352,6 +575,24 @@ void main() {
             'an error of another operation',
             (c) => c['traits']['pay']['idempotent']['conflict'] = 'stale',
             'does not declare the error stale',
+          ),
+          (
+            'a key that is no argument',
+            (c) => c['traits']['pay']['idempotent']['key'] = 'typo',
+            'pay has no input typo',
+          ),
+          (
+            'a token that is no argument',
+            (c) => c['traits']['confirm']['confirms']['token'] = 'typo',
+            'confirm has no input typo',
+          ),
+          (
+            'an enum of no errors',
+            (c) => c
+              ..remove('errors')
+              ..remove('operationErrors')
+              ..remove('traits'),
+            'No errors are declared',
           ),
           (
             'a preview without a token',

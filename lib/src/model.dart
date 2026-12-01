@@ -96,8 +96,8 @@ final class FieldDef {
     this.constant,
   });
 
-  /// The only value a required input field takes, which the generated code fills in. A
-  /// boolean stays an argument, because it usually records consent.
+  /// The only value a required input field takes, which the generated code fills in. One
+  /// with a boolean stays an argument, because that usually records consent.
   final Object? constant;
 
   final String key;
@@ -188,31 +188,34 @@ final class ResponseModel {
     roots[key] = _read(schema, key, name, scope);
   }
 
-  /// Names an enum after its property when every input gives that property the same values,
-  /// and after its own input otherwise. [prefix] keeps short names out of the library.
-  void planInputEnums(String prefix, Iterable<Json> inputs) {
+  /// Names an enum after its property when every input gives that name the same values,
+  /// and after its own input otherwise. The key of [inputs] is a prefix that keeps short
+  /// names out of the library. Properties and prefixes that differ can still share a name.
+  void planInputEnums(Map<String, Iterable<Json>> inputs) {
     final uses = <String, List<(Json, String)>>{};
-    void visit(Object? schema, String? key) {
+    void visit(Object? schema, String prefix, String? key) {
       if (schema is! Json) return;
       if (schema['enum'] case final List values when key != null) {
         final strings = values.whereType<String>().toList();
-        (uses[key] ??= []).add((schema, jsonEncode(strings)));
+        final name = dartName('${prefix}_$key', upper: true);
+        (uses[name] ??= []).add((schema, jsonEncode(strings)));
       }
-      visit(schema['items'], key);
+      visit(schema['items'], prefix, key);
       for (final entry
           in ((schema['properties'] as Json?) ?? const {}).entries) {
-        visit(entry.value, entry.key);
+        visit(entry.value, prefix, entry.key);
       }
     }
 
-    for (final input in inputs) {
-      visit(input, null);
+    for (final MapEntry(key: prefix, value: schemas) in inputs.entries) {
+      for (final schema in schemas) {
+        visit(schema, prefix, null);
+      }
     }
-    for (final entry in uses.entries) {
-      final name = dartName('${prefix}_${entry.key}', upper: true);
-      final values = {for (final (_, value) in entry.value) value};
+    for (final MapEntry(key: name, value: enums) in uses.entries) {
+      final values = {for (final (_, value) in enums) value};
       if (values.length > 1 || _names.contains(name)) continue;
-      for (final (schema, _) in entry.value) {
+      for (final (schema, _) in enums) {
         _inputEnumNames[schema] = name;
       }
     }
@@ -378,7 +381,7 @@ final class ResponseModel {
           constant:
               _input != null &&
                   required.contains(entry.key) &&
-                  entry.value['const'] is! bool
+                  !_holdsBoolean(entry.value['const'])
               ? entry.value['const']
               : null,
         ),
@@ -511,6 +514,13 @@ final class ResponseModel {
     return null;
   }
 
+  static bool _holdsBoolean(Object? value) => switch (value) {
+    bool() => true,
+    List() => value.any(_holdsBoolean),
+    Json() => value.values.any(_holdsBoolean),
+    _ => false,
+  };
+
   static Map<String, Object?> _definitions(Object? schema) => {
     if (schema is Json)
       for (final keyword in const ['definitions', r'$defs'])
@@ -585,6 +595,15 @@ String dartLiteral(String value) {
       .replaceAll('\u2029', r'\u2029');
   return "'$text'";
 }
+
+/// [value], as decoded from JSON.
+String jsonLiteral(Object? value) => switch (value) {
+  String() => dartLiteral(value),
+  List() => '<dynamic>[${value.map(jsonLiteral).join(', ')}]',
+  Json() =>
+    '<String, dynamic>{${[for (final entry in value.entries) '${dartLiteral(entry.key)}: ${jsonLiteral(entry.value)}'].join(', ')}}',
+  _ => '$value',
+};
 
 String title(String word) => word[0].toUpperCase() + word.substring(1);
 

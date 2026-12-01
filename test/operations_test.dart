@@ -159,6 +159,347 @@ void main() {
     expect(generated, contains('enum PaintRoomInputColor {'));
   });
 
+  group('inputs share an enum', () {
+    Map<String, dynamic> desk(
+      String section,
+      String action,
+      Map<String, List<String>> enums, [
+      Map<String, dynamic>? desk,
+    ]) {
+      final contract = desk ?? _desk();
+      contract[section][action]['schema'] = {
+        'type': 'object',
+        'additionalProperties': false,
+        'properties': {
+          for (final entry in enums.entries)
+            entry.key: {'type': 'string', 'enum': entry.value},
+        },
+      };
+      return contract;
+    }
+
+    test('only when names that look alike have the same values', () {
+      String generate(String second) => generateDartContract(
+        desk(
+          'actions',
+          'paint_room',
+          {
+            'delivery_mode': [second],
+          },
+          desk('actions', 'rate_room', {
+            'delivery-mode': ['fast'],
+          }),
+        ),
+        _options,
+      );
+      final other = generate('slow');
+      expect(other, isNot(contains('DeskActionDeliveryMode')));
+      expect(other, contains('enum RateRoomInputDeliveryMode {\n  fast;'));
+      expect(other, contains('enum PaintRoomInputDeliveryMode {\n  slow;'));
+      expect(
+        'enum DeskActionDeliveryMode {'.allMatches(generate('fast')),
+        hasLength(1),
+      );
+    });
+
+    test('only with the same values when two prefixes look alike', () {
+      final json = _read('options.json');
+      final options = ContractOptions.fromJson({
+        ...json,
+        'dispatchers': [
+          <String, dynamic>{...json['dispatchers'][0], 'inputClass': 'Desk'},
+          <String, dynamic>{
+            ...json['dispatchers'][1],
+            'inputClass': 'DeskAction',
+          },
+        ],
+      });
+      final generated = generateDartContract(
+        desk(
+          'questions',
+          'free_rooms',
+          {
+            'mode': ['slow'],
+          },
+          desk('actions', 'rate_room', {
+            'action_mode': ['fast'],
+          }),
+        ),
+        options,
+      );
+      expect(generated, isNot(contains('enum DeskActionMode {')));
+      expect(generated, contains('enum RateRoomInputActionMode {\n  fast;'));
+      expect(generated, contains('enum AskFreeRoomsInputMode {\n  slow;'));
+    });
+  });
+
+  test(
+    'a structured constant is filled in, unless it records consent',
+    () async {
+      final contract = _desk();
+      contract['actions']['rate_room']['schema'] = {
+        'type': 'object',
+        'additionalProperties': false,
+        'required': ['source', 'steps', 'terms'],
+        'properties': {
+          'source': {
+            'type': 'object',
+            'const': {
+              'channel': r"mobile $'",
+              'levels': [1, 2.5, null],
+              'empty': <String, dynamic>{},
+            },
+          },
+          'steps': {
+            'type': 'array',
+            'items': {'type': 'string'},
+            'const': ['a', 'b'],
+          },
+          'terms': {
+            'type': 'object',
+            'const': {
+              'read': [true],
+            },
+          },
+        },
+      };
+      final generated = generateDartContract(contract, _options);
+      await analyzeDart(generated);
+      final output = await runDart('''
+import 'dart:convert';
+$generated
+void main() => print(jsonEncode(const RateRoomInput(terms: {'read': [true]}).call.body));
+''');
+      final body = jsonDecode(output);
+      expect(body['p_with'], {
+        'source': {
+          'channel': r"mobile $'",
+          'levels': [1, 2.5, null],
+          'empty': <String, dynamic>{},
+        },
+        'steps': ['a', 'b'],
+        'terms': {
+          'read': [true],
+        },
+      });
+      DbContract.fromJson(
+        encodeSnapshot(contract),
+        _options,
+      ).validateRequest('act', body);
+    },
+  );
+
+  group('a raw dispatcher call', () {
+    Map<String, dynamic> declared() {
+      final contract = _desk({'act': 'Receipt'});
+      contract['schemas']['Receipt'] = {
+        'type': 'object',
+        'required': ['done'],
+        'properties': {
+          'done': {'type': 'boolean'},
+        },
+      };
+      return contract;
+    }
+
+    test('decodes the response of its action', () async {
+      final generated = generateDartContract(declared(), _options);
+      await analyzeDart(generated);
+      final output = await runDart('''
+$generated
+Object? answer(String action, Object? json) =>
+    DeskRpc.act(doValue: action, withValue: const {}).decode(json);
+void main() {
+  final RpcCall<Object> call = DeskRpc.act(doValue: 'book_room', withValue: const {});
+  print(call.body['p_do']);
+  print(answer('book_room', {'reference': 'B1', 'guests': 2}) is Booking);
+  print(answer('rate_room', {'done': true}) is Receipt);
+  print(answer('added_later', {'done': true}) is Receipt);
+  try {
+    answer('book_room', {'done': true});
+  } on FormatException catch (error) {
+    print(error.message);
+  }
+}
+''');
+      expect(const LineSplitter().convert(output.trim()), [
+        'book_room',
+        'true',
+        'true',
+        'true',
+        'Expected Booking.guests to be a representable integer',
+      ]);
+    });
+
+    test('keeps its type when every action answers alike', () {
+      final contract = declared();
+      (contract['responses'] as Map).remove('act.book_room');
+      (contract['schemas'] as Map).remove('Booking');
+      expect(
+        generateDartContract(contract, _options),
+        contains('static RpcCall<Receipt> act({'),
+      );
+    });
+
+    test('finds its action behind an argument of any kind', () async {
+      final contract = declared();
+      final rpc = (contract['rpcs'] as Map).values.firstWhere(
+        (rpc) => rpc['name'] == 'act',
+      );
+      for (final (parameter, argument) in [
+        ({'name': 'json', 'type': 'text', 'required': true}, "'book_room'"),
+        (
+          {'name': 'json', 'type': 'text', 'required': false},
+          "const RpcArgument('book_room')",
+        ),
+        (
+          {
+            'name': 'json',
+            'type': 'desk_api.kind',
+            'required': true,
+            'enum': {
+              'schema': 'desk_api',
+              'name': 'kind',
+              'values': ['book_room', 'rate_room'],
+            },
+          },
+          'Kind.bookRoom',
+        ),
+      ]) {
+        rpc['parameters'] = [parameter, rpc['parameters'][1]];
+        final json = _read('options.json');
+        final generated = generateDartContract(
+          contract,
+          ContractOptions.fromJson({
+            ...json,
+            'dispatchers': [
+              {'rpc': 'act', 'key': 'json', 'input': 'p_with'},
+              json['dispatchers'][1],
+            ],
+          }),
+        );
+        await analyzeDart(generated);
+        final output = await runDart('''
+$generated
+void main() => print(DeskRpc.act(json: $argument, withValue: const {})
+    .decode({'reference': 'B1', 'guests': 2}) is Booking);
+''');
+        expect(output.trim(), 'true');
+      }
+    });
+  });
+
+  test('a response that is only validated stays as it was received', () async {
+    final generated = generateDartContract(
+      _desk({'act.rate_room': 'OpeningDay'}),
+      ContractOptions.fromJson({
+        ..._read('options.json'),
+        'objectForUndeclaredResponse': true,
+        'validateOnly': ['OpeningDay'],
+      }),
+    );
+    await analyzeDart(generated);
+    final output = await runDart('''
+$generated
+void main() {
+  final RpcCall<Object?> day = DeskRpc.openingDay();
+  print(day.decode('2026-01-01'));
+  print(const RateRoomInput(mood: DeskActionMood.calm).call.decode('2026-01-02'));
+  print(DeskRpc.act(doValue: 'rate_room', withValue: const {}).decode('2026-01-03'));
+  for (final call in [DeskRpc.raw(filter: const {}), const CloseDeskInput().call, DeskRpc.act(doValue: 'close_desk', withValue: const {})]) {
+    try {
+      call.decode('text');
+    } on FormatException {
+      print('an object');
+    }
+  }
+}
+''');
+    expect(const LineSplitter().convert(output.trim()), [
+      '2026-01-01',
+      '2026-01-02',
+      '2026-01-03',
+      'an object',
+      'an object',
+      'an object',
+    ]);
+  });
+
+  group('an enforced response', () {
+    const closed = {'type': 'object', 'title': 'closed'};
+    const asked = {'type': 'object', 'title': 'asked'};
+    void generate(
+      Map<String, Map<String, Object?>> enforced, {
+      Map<String, Object?> other = asked,
+      List<String> declare = const ['act', 'ask'],
+    }) {
+      const none = {'properties': <String, dynamic>{}};
+      final json = _read('options.json');
+      final dispatchers = json['dispatchers'] as List;
+      final outcomes = <String>{};
+      for (final order in [dispatchers, dispatchers.reversed.toList()]) {
+        final contract = _desk({
+          for (final rpc in declare) '$rpc.close_desk': 'Close$rpc',
+        });
+        final schemas = {'act': closed, 'ask': other};
+        for (final rpc in declare) {
+          contract['schemas']['Close$rpc'] = {...schemas[rpc]!, ...none};
+        }
+        contract['enforcedResponses'] = {
+          for (final entry in enforced.entries)
+            entry.key: {...entry.value, ...none},
+        };
+        try {
+          generateDartContract(
+            contract,
+            ContractOptions.fromJson({...json, 'dispatchers': order}),
+          );
+          outcomes.add('accepted');
+        } on FormatException catch (error) {
+          outcomes.add(error.message);
+        }
+      }
+      // The order of the dispatchers makes no difference.
+      expect(outcomes, hasLength(1));
+      if (outcomes.single != 'accepted') throw FormatException(outcomes.single);
+    }
+
+    Matcher refuses(String message) => throwsA(
+      isA<FormatException>().having(
+        (error) => error.message,
+        'message',
+        contains(message),
+      ),
+    );
+
+    test('is the one that its operation declares', () {
+      generate({'close_desk': closed}, declare: ['act']);
+      generate({'close_desk': asked}, declare: ['ask']);
+      generate({'act.close_desk': closed, 'ask.close_desk': asked});
+      generate({'close_desk': closed}, other: closed);
+      for (final (key, enforced, declare) in [
+        ('ask.close_desk', closed, ['act', 'ask']),
+        ('act.close_desk', closed, ['ask']),
+        ('close_desk', asked, ['act']),
+        ('free_rooms', closed, <String>[]),
+      ]) {
+        expect(
+          () => generate({key: enforced}, declare: declare),
+          refuses('for $key'),
+        );
+      }
+    });
+
+    test('names its RPC when two declare another one', () {
+      for (final enforced in [closed, asked]) {
+        expect(
+          () => generate({'close_desk': enforced}),
+          refuses('act.close_desk, ask.close_desk'),
+        );
+      }
+    });
+  });
+
   test(
     'a call has the type of its response, and knows every node and error',
     () async {
@@ -216,9 +557,10 @@ void main() {
       int status,
       Map<String, Object?> body, {
       Map<String, dynamic> request = booking,
+      Map<String, dynamic>? contract,
     }) async {
       final transport = ContractMockTransport(
-        DbContract.fromJson(encodeSnapshot(_desk()), _options),
+        DbContract.fromJson(encodeSnapshot(contract ?? _desk()), _options),
         (_) async => http.Response(jsonEncode(body), status),
       );
       try {
@@ -263,6 +605,31 @@ void main() {
         expect(transport.violations.single.message, contains(message));
       });
     }
+
+    test('is checked for a failure of the server too', () async {
+      final contract = _desk();
+      contract['errors']['busy'] = {'status': 503};
+      contract['actions']['book_room']['errors'] = [
+        'busy',
+        'room_taken',
+        'too_many_guests',
+      ];
+      Future<ContractTransport> answer(int status, String? hint) =>
+          refuse(status, error(hint), contract: contract);
+      final declared = await answer(503, 'busy');
+      declared.verify();
+      expect(declared.exercised, {'act.book_room!busy'});
+      for (final (status, hint, message) in [
+        (503, 'surprise', 'undeclared error surprise'),
+        (500, null, 'undeclared error null'),
+        (503, 'room_taken', 'instead of 409'),
+        (599, 'busy', 'instead of 503'),
+      ]) {
+        final transport = await answer(status, hint);
+        expect(transport.violations.single.message, contains(message));
+      }
+      (await refuse(502, {'error': 'no upstream'})).verify();
+    });
 
     test('that declares nothing is only checked for its status', () async {
       const request = {
@@ -386,6 +753,35 @@ void main() {
       });
     }
 
+    for (final (name, first, second) in [
+      ('two decoders of one name', 'decodeAction', 'decode_action'),
+      ('a decoder named like that of the nodes', 'decodeAction', 'decodeCards'),
+    ]) {
+      test(name, () {
+        final json = _read('options.json');
+        final [act, ask] = (json['dispatchers'] as List).cast<Map>();
+        expect(
+          () => generateDartContract(
+            _desk(),
+            ContractOptions.fromJson({
+              ...json,
+              'dispatchers': [
+                <String, dynamic>{...act, 'decoder': first},
+                <String, dynamic>{...ask, 'decoder': second},
+              ],
+            }),
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (error) => error.message,
+              'message',
+              contains(second == 'decodeCards' ? second : 'decodeAction'),
+            ),
+          ),
+        );
+      });
+    }
+
     test('an unsafe SQL name', () {
       expect(
         () => actionSnapshotSql(const ActionSource.table('a; drop table b')),
@@ -408,6 +804,51 @@ void main() {
       expect(gaps['act.pay']!['input'], contains('Unsupported alternatives'));
       expect(gaps['act.undescribed']!['input'], contains('No input schema'));
       expect(gaps['raw']!['input'], 'Untyped JSON in p_filter.');
+    });
+
+    test('does not depend on the names of classes nobody generates', () {
+      final json = _read('options.json');
+      final untyped = ContractOptions.fromJson({
+        ...json,
+        'dispatchers': [
+          for (final config in json['dispatchers'] as List)
+            <String, dynamic>{
+              for (final entry in (config as Map<String, dynamic>).entries)
+                if (!entry.key.startsWith('input') || entry.key == 'input')
+                  entry.key: entry.value,
+            },
+        ],
+      });
+      Map<String, String?> inputs(
+        Map<String, dynamic> contract,
+        ContractOptions options,
+      ) => contractGaps(
+        contract,
+        options,
+      ).map((id, gaps) => MapEntry(id, gaps['input']));
+      expect(inputs(_desk(), untyped), inputs(_desk(), _options));
+
+      // Two classes of one input would share the name RateRoomInputB.
+      final contract = _desk();
+      contract['actions']['rate_room']['schema'] = {
+        'type': 'object',
+        'additionalProperties': false,
+        'properties': {
+          'b': {'type': 'object', 'properties': <String, dynamic>{}},
+          'c': {r'$ref': '#/definitions/rate_room_input_b'},
+        },
+        'definitions': {
+          'rate_room_input_b': {
+            'type': 'object',
+            'properties': <String, dynamic>{},
+          },
+        },
+      };
+      generateDartContract(contract, untyped);
+      expect(
+        inputs(contract, untyped)['act.rate_room'],
+        contains('RateRoomInputB'),
+      );
     });
 
     test('counts a declared response, for one action or all of them', () {

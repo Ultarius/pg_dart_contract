@@ -52,8 +52,87 @@ final class Confirms {
 }
 
 /// The actors a project tests with, such as its roles and `anonymous`.
-List<String> readActors(Json contract) =>
-    ((contract['actors'] as List?) ?? const []).cast<String>();
+List<String> readActors(Json contract) {
+  final actors = ((contract['actors'] as List?) ?? const []).cast<String>();
+  if (actors.toSet().length != actors.length) {
+    throw const FormatException('An actor is declared twice');
+  }
+  if (!contract.containsKey('databaseRoles')) return actors;
+  final published = contract['databaseRoles'];
+  if (published case {'unsupported': final List conditions}) {
+    throw FormatException(
+      'The roles of the database cannot be read from ${conditions.join(', ')}',
+    );
+  }
+  final roles = (published as List?)?.cast<String>().toSet();
+  if (roles == null || roles.isEmpty) {
+    throw const FormatException('The database publishes no roles');
+  }
+  final missing = roles.difference(actors.toSet());
+  if (missing.isNotEmpty) {
+    throw FormatException('No actor is declared for role ${missing.first}');
+  }
+  if (actors.length > roles.length + 1) {
+    throw FormatException(
+      'Only one of the actors ${actors.where((a) => !roles.contains(a)).join(', ')} can be without a role',
+    );
+  }
+  for (final field in ((contract['roleFields'] as List?) ?? const [])) {
+    final values = _enumAt(contract, field as String);
+    if (values == null || !_same(values, roles)) {
+      throw FormatException(
+        '$field allows ${values?.join(', ') ?? 'no listed values'}, '
+        'and the database ${(roles.toList()..sort()).join(', ')}',
+      );
+    }
+  }
+  return actors;
+}
+
+/// The actor that calls without credentials.
+String? readAnonymous(Json contract) {
+  final actors = readActors(contract);
+  final roles = (contract['databaseRoles'] as List?)?.toSet();
+  for (final actor in actors) {
+    if (roles == null ? actor == 'anonymous' : !roles.contains(actor)) {
+      return actor;
+    }
+  }
+  return null;
+}
+
+bool _same(Set<Object?> a, Set<Object?> b) =>
+    a.length == b.length && a.containsAll(b);
+
+/// The enum of a response field, such as `SignIn.role`.
+Set<Object?>? _enumAt(Json contract, String path) {
+  final [name, ...fields] = path.split('.');
+  final root = (contract['schemas'] as Json?)?[name];
+  Object? schema = root;
+  for (final field in fields) {
+    schema = _target(schema, root);
+    final properties = schema is Json ? schema['properties'] : null;
+    schema = properties is Json ? properties[field] : null;
+  }
+  final target = _target(schema, root);
+  return target is Json ? (target['enum'] as List?)?.toSet() : null;
+}
+
+/// Follows the references of [schema] within [root], also from one to the next.
+Object? _target(Object? schema, Object? root) {
+  final followed = <String>{};
+  var target = schema;
+  while (target is Json && target[r'$ref'] is String) {
+    final reference = target[r'$ref'] as String;
+    if (!reference.startsWith('#') || !followed.add(reference)) return null;
+    target = root;
+    for (final part in reference.split('/').skip(1)) {
+      final key = part.replaceAll('~1', '/').replaceAll('~0', '~');
+      target = target is Json ? target[key] : null;
+    }
+  }
+  return target;
+}
 
 /// The declared traits of every operation, once they agree with the rest of the contract.
 Map<String, Traits> readTraits(Json contract, ContractOptions options) {
@@ -154,7 +233,10 @@ void _known(Json config, Set<String> names, Operation operation) {
 String? _field(Object? name, Operation operation) {
   if (name == null) return null;
   final properties = operation.inputSchema?['properties'] as Json?;
-  if (operation.action != null && properties?.containsKey(name) != true) {
+  final fields = operation.action == null
+      ? operation.arguments
+      : properties?.keys ?? const <String>[];
+  if (!fields.contains(name)) {
     throw FormatException('${operation.id} has no input $name');
   }
   return name as String;

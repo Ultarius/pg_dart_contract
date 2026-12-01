@@ -20,12 +20,6 @@ Map<String, Map<String, String>> contractGaps(
       rpc['name'] as String: rpc,
   };
   final responses = (contract['responses'] as Json?) ?? const {};
-  final model = ResponseModel()
-    ..planNames({
-      for (final operation in operations)
-        if (operation.action != null)
-          operation.inputName: ?operation.inputSchema,
-    }, const []);
   final gaps = <String, Map<String, String>>{};
   final declared = readTraits(contract, options);
   final hasActors = readActors(contract).isNotEmpty;
@@ -33,7 +27,7 @@ Map<String, Map<String, String>> contractGaps(
     final rpc = rpcs[operation.rpc]!;
     final input = operation.action == null
         ? _argumentGap(rpc)
-        : inputGap(operation, model);
+        : inputGap(operation);
     final output =
         rpc['mediaType'] != null ||
             responses.containsKey(operation.id) ||
@@ -61,14 +55,22 @@ Map<String, Map<String, String>> contractGaps(
   return gaps;
 }
 
-/// Why the input of an action has no Dart class, or only a loose one.
-String? inputGap(Operation operation, ResponseModel model) {
+/// Why the input of an action has no Dart class, or only a loose one. Each is read by
+/// itself, because only generating them decides which classes meet in one library.
+String? inputGap(Operation operation) {
   final schema = operation.inputSchema;
   if (schema == null) return 'No input schema is published.';
-  return model.readInput(operation.inputName, schema).gap ??
-      (schema['additionalProperties'] == false
-          ? null
-          : 'The input accepts undeclared fields.');
+  final name = operation.inputName;
+  final model = ResponseModel()..planNames({name: schema}, const []);
+  try {
+    final gap = model.readInput(name, schema).gap;
+    if (gap != null) return gap;
+  } on FormatException catch (error) {
+    return '${error.message}.';
+  }
+  return schema['additionalProperties'] == false
+      ? null
+      : 'The input accepts undeclared fields.';
 }
 
 String? _traitGap(Traits? traits, {required bool writes}) => [

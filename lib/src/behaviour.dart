@@ -8,9 +8,12 @@ import 'traits.dart';
 typedef CallResult = ({int status, Object? body});
 
 /// How the checks reach an API. A project writes one, and any test framework can run them.
-abstract interface class BehaviourDriver {
-  /// Calls [rpc] as [actor], one of the contract's actors.
-  Future<CallResult> call(String actor, String rpc, Json body);
+/// [A] is its generated actor enum, so a switch over it has to handle a new actor.
+abstract interface class BehaviourDriver<A extends Object> {
+  /// What identifies [actor], such as a session token, or null for the actor without any.
+  Future<String?> credentials(A actor);
+
+  Future<CallResult> call(String? credentials, String rpc, Json body);
 
   /// Anything that differs when [operation] has had an effect, such as a hash of the tables
   /// it writes. It is compared as JSON.
@@ -42,10 +45,14 @@ final class BehaviourCheck {
 
 /// The checks for every declared trait. An operation without the fixture it needs gets a
 /// check that fails, so a new trait cannot go untested.
-List<BehaviourCheck> behaviourChecks(
+///
+/// [actors] are the values of the generated enum, and [named] gives their wire values.
+List<BehaviourCheck> behaviourChecks<A extends Object>(
   Json contract,
   ContractOptions options, {
-  required BehaviourDriver driver,
+  required List<A> actors,
+  required String Function(A actor) named,
+  required BehaviourDriver<A> driver,
   required Map<String, BehaviourFixture> fixtures,
 }) {
   final traits = readTraits(contract, options);
@@ -53,14 +60,23 @@ List<BehaviourCheck> behaviourChecks(
   if (unknown.isNotEmpty) {
     throw FormatException('No traits are declared for ${unknown.join(', ')}');
   }
-  final actors = readActors(contract);
+  final byName = {for (final actor in actors) named(actor): actor};
+  final declaredActors = readActors(contract);
+  if (byName.length != actors.length ||
+      byName.length != declaredActors.length ||
+      !declaredActors.every(byName.containsKey)) {
+    throw FormatException(
+      'The contract has the actors ${declaredActors.join(', ')}, and not ${byName.keys.join(', ')}',
+    );
+  }
   return [
     for (final operation in readOperations(contract, options))
       if (traits[operation.id] case final declared?)
         ..._Checks(
           operation,
           declared,
-          actors,
+          {for (final name in declaredActors) name: byName[name]!},
+          readAnonymous(contract),
           options,
           driver,
           fixtures[operation.id],
@@ -68,11 +84,12 @@ List<BehaviourCheck> behaviourChecks(
   ];
 }
 
-final class _Checks {
+final class _Checks<A extends Object> {
   _Checks(
     this.operation,
     this.traits,
     this.actors,
+    this.anonymous,
     this.options,
     this.driver,
     this.fixture,
@@ -80,23 +97,29 @@ final class _Checks {
 
   final Operation operation;
   final Traits traits;
-  final List<String> actors;
+  final Map<String, A> actors;
+  final String? anonymous;
   final ContractOptions options;
-  final BehaviourDriver driver;
+  final BehaviourDriver<A> driver;
   final BehaviourFixture? fixture;
 
   String get id => operation.id;
 
   Iterable<BehaviourCheck> all() sync* {
     if (traits.roles case final roles?) {
-      for (final actor in actors) {
+      for (final actor in actors.keys) {
         yield roles.contains(actor)
             ? _check('$actor may call it', (input) async {
-                _accepted(await _call(actor, input), 'as $actor');
+                final call = await _caller(actor);
+                _accepted(await call(input), 'as $actor');
               })
             : _check('$actor is refused', (input) async {
+                final call = await _caller(actor);
                 await _unchanged(input, () async {
-                  final result = await _call(actor, input);
+                  final result = await call(input);
+                  if (actor != anonymous && result.status == 401) {
+                    _fail('did not accept the credentials of $actor');
+                  }
                   if (!const {401, 403}.contains(result.status)) {
                     _fail('answered ${_describe(result)} to $actor');
                   }
@@ -107,9 +130,10 @@ final class _Checks {
     final repeat = traits.repeat;
     if (repeat != null && repeat.safe) {
       yield _check('repeating it changes nothing', (input) async {
-        _accepted(await _call(_actor, input), 'first');
+        final call = await _caller(_actor);
+        _accepted(await call(input), 'first');
         await _unchanged(input, () async {
-          final again = await _call(_actor, input);
+          final again = await call(input);
           repeat.refused
               ? _refused(again, repeat.error, 'when it was repeated')
               : _accepted(again, 'when it was repeated');
@@ -119,6 +143,7 @@ final class _Checks {
         yield _check('its $key cannot be used for something else', (
           input,
         ) async {
+          if (input[key] == null) _fail('needs a fixture with $key');
           final vary = fixture!.vary;
           if (vary == null) _fail('needs a fixture that varies its input');
           final other = vary(input);
@@ -126,10 +151,11 @@ final class _Checks {
               jsonEncode(other) == jsonEncode(input)) {
             _fail('needs a fixture that keeps $key and changes something else');
           }
-          _accepted(await _call(_actor, input), 'first');
+          final call = await _caller(_actor);
+          _accepted(await call(input), 'first');
           await _unchanged(input, () async {
             _refused(
-              await _call(_actor, other),
+              await call(other),
               repeat.conflict,
               'when $key was used again',
             );
@@ -142,7 +168,8 @@ final class _Checks {
         if (input[confirms.token] == null) {
           _fail('needs a fixture with ${confirms.token}');
         }
-        _accepted(await _call(_actor, input), 'with a current preview');
+        final call = await _caller(_actor);
+        _accepted(await call(input), 'with a current preview');
       });
       yield _check('it refuses a preview that is no longer current', (
         input,
@@ -150,9 +177,10 @@ final class _Checks {
         final outdate = fixture!.outdate;
         if (outdate == null) _fail('needs a fixture that outdates its input');
         await outdate(input);
+        final call = await _caller(_actor);
         await _unchanged(input, () async {
           _refused(
-            await _call(_actor, input),
+            await call(input),
             confirms.error,
             'with an outdated preview',
           );
@@ -162,13 +190,14 @@ final class _Checks {
         input,
       ) async {
         final token = input[confirms.token];
+        final call = await _caller(_actor);
         for (final (name, changed) in [
           ('without it', {...input}..remove(confirms.token)),
           if (token is String && token.isNotEmpty)
             ('with another one', {...input, confirms.token: _other(token)}),
         ]) {
           await _unchanged(input, () async {
-            final result = await _call(_actor, changed);
+            final result = await call(changed);
             // A required field may already be refused as part of the input.
             if (result.status < 400 || result.status >= 500) {
               _fail('answered ${_describe(result)} $name');
@@ -190,13 +219,32 @@ final class _Checks {
   String get _actor {
     final roles = traits.roles;
     if (roles == null) _fail('needs its roles, to know who to call it as');
-    return actors.firstWhere(roles.contains);
+    return actors.keys.firstWhere(roles.contains);
   }
 
-  Future<CallResult> _call(String actor, Json input) {
+  /// A missing or borrowed identity would make a refusal look right.
+  Future<String?> _credentials(String actor) async {
+    final own = await driver.credentials(actors[actor]!);
+    if ((own == null) != (actor == anonymous)) {
+      _fail(
+        '${own == null ? 'has no' : 'should have no'} credentials for $actor',
+      );
+    }
+    if (own == null) return null;
+    for (final other in actors.keys) {
+      if (other != actor && await driver.credentials(actors[other]!) == own) {
+        _fail('has the same credentials for $actor and $other');
+      }
+    }
+    return own;
+  }
+
+  /// Calls as [actor]. Signing in may write, so it comes before any state is compared.
+  Future<Future<CallResult> Function(Json input)> _caller(String actor) async {
+    final credentials = await _credentials(actor);
     final dispatcher = operation.dispatcher;
-    return driver.call(
-      actor,
+    return (input) => driver.call(
+      credentials,
       operation.rpc,
       dispatcher == null
           ? input

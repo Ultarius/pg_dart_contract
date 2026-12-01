@@ -56,7 +56,7 @@ class ContractTransport extends http.BaseClient {
         : jsonDecode(utf8.decode(request.bodyBytes));
     _contract.validateRequest(rpc, body);
     final response = await _inner.send(request);
-    if (response.statusCode >= 400 && response.statusCode < 500) {
+    if (response.statusCode >= 400 && response.statusCode < 600) {
       final bytes = await response.stream.toBytes();
       final error = _contract.validateError(
         rpc,

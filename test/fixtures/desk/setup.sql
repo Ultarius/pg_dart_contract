@@ -24,6 +24,20 @@ insert into desk_private.writes (action, schema) values
 update desk_private.writes set errors = '{room_taken,too_many_guests}' where action = 'book_room';
 update desk_private.writes set errors = '{}', traits = '{"idempotent":true}' where action = 'close_desk';
 
+create type desk_private.staff as enum ('keeper', 'guest');
+create table desk_private.accounts (
+  role text not null check (role in ('keeper', 'guest', 'it''s')),
+  code varchar(9) check (code in ('a', 'b')),
+  level integer check (level > 0), shift text check (shift = 'day' or shift in ('a', 'b')),
+  single text check (single in ('staff')), kind desk_private.staff check (kind in ('keeper', 'guest')),
+  -- As PostgreSQL writes a varchar list after a restore.
+  restored varchar(9) check (restored::text = any (array['a'::varchar::text, 'b'::varchar::text])),
+  narrowed text check (narrowed in ('a', 'b')) check (narrowed in ('b', 'c')),
+  negated text check ((negated in ('retired', 'former')) is false),
+  partly text check (partly in ('a', 'b')) check (partly <> 'b'),
+  unchecked text, constraint later check (unchecked in ('a')) not enforced
+);
+
 create table desk_private.errors (error text primary key, status integer not null);
 insert into desk_private.errors values
   ('sign_in', 401), ('room_taken', 409), ('too_many_guests', 422), ('closed_day', 404);

@@ -49,6 +49,75 @@ from ${_qualified(source.relation)};
 ''';
 }
 
+/// Where a database says which roles its accounts can have.
+final class RoleSource {
+  /// The values that every CHECK constraint on only [column] allows, such as
+  /// `role in ('a', 'b')` on text, varchar or an enum. Any other condition is refused,
+  /// rather than read as a role. A view in [RoleSource.table] can list the roles instead.
+  const RoleSource.check(this.relation, String this.column) : _kind = 'check';
+
+  /// The labels of an enum type.
+  const RoleSource.enumType(this.relation) : column = null, _kind = 'enum';
+
+  /// A table or view with one row for each role.
+  const RoleSource.table(this.relation, String this.column) : _kind = 'table';
+
+  final String relation;
+  final String? column;
+  final String _kind;
+}
+
+/// Reads [source] into the section `databaseRoles`, which the declared actors must match.
+String roleSnapshotSql(RoleSource source) {
+  final relation = _qualified(source.relation);
+  if (source._kind == 'check') {
+    return _checkedRoles(relation, _name(source.column!));
+  }
+  final roles = source._kind == 'enum'
+      ? 'select enumlabel::text as role from pg_enum '
+            "where enumtypid = '$relation'::regtype"
+      : 'select ${_name(source.column!)}::text as role from $relation';
+  return "select jsonb_build_object('databaseRoles', "
+      'jsonb_agg(role order by role)) from ($roles) roles;\n';
+}
+
+/// Reads a constraint only when its whole definition lists values, so not with NOT VALID
+/// or NOT ENFORCED either. The type of the column decides how PostgreSQL writes it, and
+/// one that does not compare by its exact text, such as char or citext, is not read.
+String _checkedRoles(String relation, String column) {
+  const value = "'(?:[^']|'')*'::[A-Za-z0-9_ .\"]+";
+  // A varchar array is cast as a whole, and after a restore by item.
+  const item = '(?:$value|[(]$value[)]::text)';
+  const items = 'ARRAY[[]$item(?:, $item)*[]]';
+  const list =
+      ' = (?:$item|ANY [(](?:$items|[(]$items[)]::text[[][]])[)])[)][)]\$';
+  return '''
+with checks as (
+  select c.oid, pg_get_constraintdef(c.oid) as definition, '^CHECK [(][(]' || case
+    when t.typtype = 'e' or t.oid = 'text'::regtype then quote_ident(a.attname)
+    when t.oid = 'varchar'::regtype then '[(]' || quote_ident(a.attname) || '[)]::text'
+  end || ${_literal(list)} as listed, coalesce(l.collisdeterministic, true) as exact
+  from pg_constraint c
+  join pg_attribute a on a.attrelid = c.conrelid and c.conkey = array[a.attnum]
+  join pg_type t on t.oid = a.atttypid
+  left join pg_collation l on l.oid = a.attcollation
+  where c.contype = 'c' and c.conrelid = '$relation'::regclass and a.attname = '$column'
+), unread as (
+  select definition from checks where not (exact and coalesce(definition ~ listed, false))
+), roles as (
+  select replace(found[1], ${_literal("''")}, ${_literal("'")}) as role
+  from checks, regexp_matches(definition, ${_literal("'((?:[^']|'')*)'::")}, 'g') found
+  group by 1 having count(distinct oid) = (select count(*) from checks)
+)
+select jsonb_build_object('databaseRoles', case
+  when exists (select from unread) then
+    (select jsonb_build_object('unsupported', jsonb_agg(definition order by definition)) from unread)
+  else (select jsonb_agg(role order by role) from roles) end);
+''';
+}
+
+String _literal(String value) => "'${value.replaceAll("'", "''")}'";
+
 /// Reads the declared errors and their HTTP status from a table or view.
 String errorSnapshotSql(
   String relation, {

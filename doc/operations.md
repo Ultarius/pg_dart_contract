@@ -16,9 +16,9 @@ Any other SQL or committed file can supply the same section: `{"actions": {"pay"
 
 ## Generate types
 
-- **`inputClass`** of a dispatcher generates an input for every action, as variants of one sealed class. A required string or number constant is filled in. A boolean constant stays an argument, because it usually records consent. `inputPrefix` keeps two dispatchers with the same action apart.
-- **Enums** that mean the same in every input are shared and named after their property. Otherwise each is named after its own input.
-- **`typedCalls`** gives every `RpcCall` the type of its declared response: `call.decode(json)`.
+- **`inputClass`** of a dispatcher generates an input for every action, as variants of one sealed class. A required constant is filled in. One with a boolean stays an argument, because that usually records consent. `inputPrefix` keeps two dispatchers with the same action apart.
+- **Enums** that have the same values in every input are shared and named after their property. Otherwise each is named after its own input.
+- **`typedCalls`** gives every `RpcCall` the type of its declared response: `call.decode(json)`. A dispatcher RPC decodes the response of the action it is given, and is a `RpcCall<Object>` when those differ.
 - **`nestedNodes.nodeClass`** generates a sealed class of the declared nodes, and a function that lists every node of a response.
 
 ## Errors
@@ -33,23 +33,36 @@ Declare each code with its HTTP status in `errors`, and the codes of an operatio
 
 ## Traits
 
-Traits state what holds beyond shapes. Name the `actors` a project tests with, and declare:
+Traits state what holds beyond shapes. Name the `actors` a project tests with. `actorEnum` generates an enum of them. `roleSnapshotSql` reads the roles of the database from a CHECK constraint, an enum type or a table:
+
+```dart
+roleSnapshotSql(const RoleSource.check('auth.members', 'member_role'));
+```
+
+A constraint has to list the roles, such as `role in ('a', 'b')`, and several allow what they have in common. Any other condition on that column is refused, and a view can list the roles instead. Every role then needs an actor, and one actor can be without a role. `roleFields`, such as `["SignIn.role"]`, lists responses that must allow the same roles. Declare for each operation:
 
 | Trait | Example | Checks |
 |---|---|---|
-| `roles` | `["clerk"]` | Each actor may call it, or is refused with 401 or 403 and changes nothing |
-| `idempotent` | `true`, `false`, `{"key": "payment_id", "conflict": "used_key"}`, `{"replay": "refused", "error": "gone"}` | Repeating a call changes nothing. Its key cannot be used for something else |
+| `roles` | `["clerk"]` | Each actor may call it, or is refused with 403 and changes nothing. Without credentials it may also be 401 |
+| `idempotent` | `true`, `false`, `{"key": "payment_id", "conflict": "used_key"}`, `{"replay": "refused", "error": "gone"}` | Repeating a call changes nothing. Its key, an argument or input field, cannot be used for something else |
 | `confirms` | `{"token": "review_token", "error": "stale_preview"}` | A current preview is accepted. An outdated one, no token and another token are refused |
 
 `false` records that repeating a call does its work again, and is not checked.
 
 ```dart
-for (final check in behaviourChecks(contract, options, driver: driver, fixtures: fixtures)) {
+for (final check in behaviourChecks(
+  contract,
+  options,
+  actors: ShopActor.values,
+  named: (actor) => actor.wireValue,
+  driver: driver,
+  fixtures: fixtures,
+)) {
   test(check.name, check.run);
 }
 ```
 
-A project writes one `BehaviourDriver` and a fixture for each operation. A missing fixture fails. `stateSnapshotSql` compares whole tables of a disposable database.
+A project writes one `BehaviourDriver` and a fixture for each operation. Its `credentials` switches over the actor enum, so a new actor does not compile until it is handled. It is called before any state is compared, so signing in may write. Missing, borrowed and expired credentials fail, because each would look like a refusal. A missing fixture fails. `stateSnapshotSql` compares whole tables of a disposable database.
 
 ## Coverage
 

@@ -183,6 +183,36 @@ Future<void> _checkAdapters(_Stack stack) async {
       generateDartContract({...expected, ...responses}, options)) {
     throw StateError('The live desk generates other code than its fixture.');
   }
+  for (final (source, roles) in [
+    (
+      const RoleSource.check('desk_private.accounts', 'role'),
+      '["guest", "it\'s", "keeper"]',
+    ),
+    (const RoleSource.check('desk_private.accounts', 'code'), '["a", "b"]'),
+    (const RoleSource.check('desk_private.accounts', 'single'), '["staff"]'),
+    (
+      const RoleSource.check('desk_private.accounts', 'kind'),
+      '["guest", "keeper"]',
+    ),
+    (const RoleSource.check('desk_private.accounts', 'restored'), '["a", "b"]'),
+    (const RoleSource.check('desk_private.accounts', 'narrowed'), '["b"]'),
+    for (final column in ['level', 'shift', 'negated', 'partly', 'unchecked'])
+      (RoleSource.check('desk_private.accounts', column), 'unsupported'),
+    (const RoleSource.check('desk_private.writes', 'action'), 'null'),
+    (const RoleSource.enumType('desk_private.staff'), '["guest", "keeper"]'),
+    (
+      const RoleSource.table('desk_private.questions', 'name'),
+      '["close_desk", "free_rooms"]',
+    ),
+  ]) {
+    final read = (await stack.sql('desk', roleSnapshotSql(source))).trim();
+    final matches = roles == 'unsupported'
+        ? read.startsWith('{"databaseRoles": {"unsupported": ["CHECK (')
+        : read == '{"databaseRoles": $roles}';
+    if (!matches) {
+      throw StateError('Roles of ${source.relation} ${source.column}: $read');
+    }
+  }
   final state = stateSnapshotSql(
     ['desk_private'],
     except: ['desk_private.errors'],

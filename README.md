@@ -63,6 +63,7 @@ Declare the JSON that PostgREST sends for every function that does not return `j
 - A nullable enum must list `null` among its values. An `anyOf` or `oneOf` of one shape and null is nullable.
 - A union of scalars is an `Object` that the validator checks. Tuples are a `List<Object?>`.
 - Alternatives of objects become a sealed class when each has a different string `const` in a shared required property, or when they are closed and each requires a key of its own.
+- An inline object is named after its path, such as `ShopOrdersItem`. Put it under `definitions` to choose its name and keep it stable.
 - A definition or SQL enum keeps its own name. When two would share one, each is qualified, such as `OrdersRow` and `InvoicesRow`.
 - A function that returns a domain named after a media type, such as `"*/*"` or `"image/png"`, needs no declaration, and its bytes pass through unchanged.
 - Schemas listed in `validateOnly` check responses without Dart classes.

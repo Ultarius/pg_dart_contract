@@ -17,6 +17,7 @@ final class ContractOptions {
     this.unknownVariants = false,
     this.typedCalls = false,
     this.errors,
+    this.actorEnum,
   });
 
   factory ContractOptions.fromJson(Json json) => ContractOptions(
@@ -65,6 +66,7 @@ final class ContractOptions {
       ),
       _ => null,
     },
+    actorEnum: json['actorEnum'] as String?,
   );
 
   final String schema;
@@ -102,6 +104,9 @@ final class ContractOptions {
 
   /// Gives every call the type of its declared response, and a decoder for it.
   final bool typedCalls;
+
+  /// Generates an enum of the actors the traits name.
+  final String? actorEnum;
 
   /// How a failed call says which declared error it is.
   final ErrorOptions? errors;
