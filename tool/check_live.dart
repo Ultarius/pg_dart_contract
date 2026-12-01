@@ -137,6 +137,53 @@ Future<void> _check(_Stack stack, Directory temp) async {
   await stack.checkBooking(address);
 }
 
+Future<void> _checkFailureSites(_Stack stack, String database) async {
+  const function = 'desk_private.fail';
+  final sites = readFailureSites(
+    await stack.sql(database, failureSitesSql(function)),
+  );
+  if ('$sites' !=
+      '[desk_private.refuse line 3: closed_day, desk_private.refuse line 7: room_taken]') {
+    throw StateError('Other failure sites were read: $sites');
+  }
+  Future<String> definition() => stack.sql(
+    database,
+    "select pg_get_functiondef('$function'::regproc), proacl, oid from pg_proc where oid = '$function'::regproc",
+  );
+  // A refusal as PostgREST would answer it.
+  Future<Map<String, dynamic>> refusal(bool second) async => _json(
+    await stack.sql(database, '''
+create temp table answer (body jsonb);
+do \$body\$
+declare hint text; detail text; message text; state text;
+begin
+  perform desk_private.refuse($second);
+exception when others then
+  get stacked diagnostics hint = pg_exception_hint, detail = pg_exception_detail, message = message_text, state = returned_sqlstate;
+  insert into answer values (jsonb_build_object('code', state, 'hint', hint, 'details', detail, 'message', message));
+end \$body\$;
+select body from answer;
+'''),
+  );
+  final before = await definition();
+  await stack.sql(database, traceFailuresSql(function));
+  await stack.sql(database, traceFailuresSql(function));
+  for (final (second, site) in [(false, sites.first), (true, sites.last)]) {
+    final body = await refusal(second);
+    if (failureSiteOf(body, function) != '${site.function} line ${site.line}' ||
+        body['hint'] != site.error ||
+        body['code'] != 'PT409') {
+      throw StateError('A traced refusal answered $body');
+    }
+  }
+  await stack.sql(database, traceFailuresSql(function, on: false));
+  await stack.sql(database, traceFailuresSql(function, on: false));
+  if (await definition() != before ||
+      failureSiteOf(await refusal(true), function) != null) {
+    throw StateError('The trace was not taken back.');
+  }
+}
+
 /// A database that publishes its actions in a table and through a function.
 Future<DbContract> _checkAdapters(_Stack stack) async {
   const database = 'notes';
@@ -187,6 +234,69 @@ Future<DbContract> _checkAdapters(_Stack stack) async {
   if (generateDartContract({...snapshot, ...responses}, options) !=
       generateDartContract({...expected, ...responses}, options)) {
     throw StateError('The live desk generates other code than its fixture.');
+  }
+  await _checkFailureSites(stack, database);
+  final published = [
+    for (final sql in [
+      scenarioSnapshotSql(
+        fixtures: 'desk_private.fixtures',
+        failures: 'desk_private.failures',
+      ),
+      nodeSnapshotSql('desk_private.nodes'),
+    ])
+      encodeSnapshot(_json(await stack.sql(database, sql))),
+  ];
+  for (final (read, wanted) in [
+    (
+      published.first,
+      {
+        'scenarios': {
+          'fixtures': {
+            'booking': {
+              'operation': 'act.book_room',
+              'input': {'guests': 1, 'room': null},
+              'outputs': {
+                'id': {
+                  'table': 'desk_private.bookings',
+                  'where': {
+                    'room': {r'$input': 'room'},
+                  },
+                  'column': 'id',
+                },
+              },
+              'stored': {
+                'desk_private.bookings': [
+                  {'note': null},
+                ],
+              },
+            },
+            'closing': {'operation': 'act.close_desk', 'input': {}},
+          },
+          'failures': {
+            'act.book_room!room_taken': {
+              'after': ['booking'],
+            },
+            'act.book_room!sign_in#guest': {
+              'actor': 'visitor',
+              'input': {'guests': 2},
+            },
+          },
+        },
+      },
+    ),
+    (
+      published.last,
+      {
+        'nodes': {'text': 'TextNode'},
+        'schemas': {
+          'TextNode': {'type': 'object'},
+        },
+      },
+    ),
+  ]) {
+    if (read != encodeSnapshot(_json(jsonEncode(wanted)))) {
+      throw StateError('The adapter read other scenarios or nodes:\n$read');
+    }
   }
   for (final (source, roles) in [
     (

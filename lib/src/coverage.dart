@@ -4,12 +4,13 @@ import 'dart:io';
 import 'model.dart';
 import 'operations.dart';
 import 'options.dart';
+import 'scenarios.dart';
 import 'snapshot.dart';
 import 'traits.dart';
 
 /// What the contract does not declare, as `{operation: {aspect: why}}`. The aspects are
-/// `input` and `output`, `errors` for a project that declares its errors, and `traits` for
-/// one that names its actors.
+/// `input` and `output`, `errors` for a project that declares its errors, `traits` for one
+/// that names its actors, and `scenarios` for one that publishes those.
 Map<String, Map<String, String>> contractGaps(
   Json contract,
   ContractOptions options,
@@ -23,6 +24,9 @@ Map<String, Map<String, String>> contractGaps(
   final gaps = <String, Map<String, String>>{};
   final declared = readTraits(contract, options);
   final hasActors = readActors(contract).isNotEmpty;
+  final scenarios = contract.containsKey('scenarios')
+      ? readScenarios(contract, options)
+      : null;
   for (final operation in operations) {
     final rpc = rpcs[operation.rpc]!;
     final input = operation.action == null
@@ -46,12 +50,16 @@ Map<String, Map<String, String>> contractGaps(
             writes: !const {'s', 'i'}.contains(rpc['volatility']),
           )
         : null;
-    if ([input, output, errors, traits].any((gap) => gap != null)) {
+    final scenario = scenarios == null
+        ? null
+        : _scenarioGap(operation, declared[operation.id], scenarios);
+    if ([input, output, errors, traits, scenario].any((gap) => gap != null)) {
       gaps[operation.id] = {
         'input': ?input,
         'output': ?output,
         'errors': ?errors,
         'traits': ?traits,
+        'scenarios': ?scenario,
       };
     }
   }
@@ -75,6 +83,24 @@ String? inputGap(Operation operation, {bool validateOnly = false}) {
   return schema['additionalProperties'] == false
       ? null
       : 'The input accepts undeclared fields.';
+}
+
+String? _scenarioGap(Operation operation, Traits? traits, Scenarios scenarios) {
+  final reached = {
+    ...traitErrors(traits),
+    for (final failure in scenarios.failures)
+      if (failure.operation == operation.id) failure.error,
+  };
+  final missing = {...?operation.errors}.difference(reached).toList()..sort();
+  return [
+    if (traits != null)
+      switch (scenarios.example(operation.id)) {
+        null => 'No fixture calls it.',
+        ScenarioFixture(stored: null) => 'Nothing says what it stores.',
+        _ => '',
+      },
+    if (missing.isNotEmpty) 'Nothing causes ${missing.join(', ')}.',
+  ].where((gap) => gap.isNotEmpty).join(' ').nullIfEmpty;
 }
 
 String? _traitGap(Traits? traits, {required bool writes}) => [

@@ -18,6 +18,7 @@ final class ContractOptions {
     this.unknownResponseEnums = false,
     this.strictNumbers = false,
     this.typedCalls = false,
+    this.callImport,
     this.errors,
     this.actorEnum,
   });
@@ -63,6 +64,7 @@ final class ContractOptions {
     unknownResponseEnums: json['unknownResponseEnums'] == true,
     strictNumbers: json['strictNumbers'] == true,
     typedCalls: json['typedCalls'] == true,
+    callImport: json['callImport'] as String?,
     errors: switch (json['errors']) {
       final Json config => ErrorOptions(
         enumName: config['enumName'] as String,
@@ -121,6 +123,10 @@ final class ContractOptions {
 
   /// Gives every call the type of its declared response, and a decoder for it.
   final bool typedCalls;
+
+  /// The library that declares `RpcCall<T>`, for [typedCalls] of several contracts that one
+  /// client sends. [rpcCallSource] is that class, which needs no package.
+  final String? callImport;
 
   /// Generates an enum of the actors the traits name.
   final String? actorEnum;

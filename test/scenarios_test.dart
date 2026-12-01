@@ -1,0 +1,882 @@
+import 'dart:convert';
+
+import 'package:pg_dart_contract/pg_dart_contract.dart';
+import 'package:test/test.dart';
+
+typedef _Json = Map<String, dynamic>;
+
+const _options = ContractOptions(
+  schema: 'shelf',
+  callerRole: 'web',
+  errors: ErrorOptions(enumName: 'ShelfError', requireDeclared: true),
+  dispatchers: [
+    DispatcherOptions(rpc: 'submit', key: 'action', input: 'input'),
+  ],
+);
+
+_Json _rpc(String name, List<String> parameters) => {
+  'name': name,
+  'kind': 'f',
+  'effectiveExecute': {'web': true},
+  'returns': 'jsonb',
+  'volatility': 'v',
+  'parameters': [
+    for (final parameter in parameters)
+      {'name': parameter, 'type': 'text', 'required': true},
+  ],
+};
+
+_Json _input(Iterable<String> fields) => {
+  'schema': {
+    'type': 'object',
+    'additionalProperties': false,
+    'properties': {
+      for (final field in fields) field: {'type': 'string'},
+    },
+  },
+};
+
+/// Boxes go on a shelf, and an item goes in a box.
+_Json _contract([void Function(_Json contract)? change]) {
+  final contract = jsonDecode(
+    jsonEncode({
+      'version': 1,
+      'rpcs': {
+        'list': _rpc('list', ['what']),
+        'submit': _rpc('submit', ['action', 'input']),
+      },
+      'actions': {
+        'add_box': {
+          ..._input(['code']),
+          'traits': {
+            'roles': ['clerk'],
+            'idempotent': {'replay': 'refused', 'error': 'used_code'},
+          },
+        },
+        'put': {
+          ..._input(['item_id', 'box_id', 'other_id']),
+          'traits': {
+            'roles': ['clerk'],
+            'idempotent': {'key': 'item_id', 'conflict': 'used_code'},
+          },
+        },
+      },
+      'actors': ['anonymous', 'clerk'],
+      'errors': {
+        'gone': {'status': 404},
+        'too_long': {'status': 414},
+        'same_box': {'status': 409},
+        'full': {'status': 409},
+        'used_code': {'status': 409},
+        'sign_in': {'status': 401},
+      },
+      'operationErrors': {
+        '*': ['sign_in'],
+        'list': ['too_long'],
+        'submit.add_box': ['used_code'],
+        'submit.put': ['full', 'gone', 'same_box', 'used_code'],
+      },
+      'scenarios': {
+        'fixtures': {
+          'box': {
+            'operation': 'submit.add_box',
+            'input': {
+              'code': {r'$unique': 'B'},
+            },
+            'stored': {
+              'shelf.boxes': [
+                {
+                  'code': {r'$input': 'code'},
+                  'route': {r'$output': 'route'},
+                },
+              ],
+            },
+            'outputs': {
+              'id': {
+                'table': 'shelf.boxes',
+                'where': {
+                  'code': {r'$input': 'code'},
+                },
+                'column': 'id',
+              },
+              'route': {
+                'table': 'shelf.boxes',
+                'where': {
+                  'code': {r'$input': 'code'},
+                },
+                'column': 'route',
+              },
+            },
+          },
+          'item': {
+            'operation': 'submit.put',
+            'input': {
+              'item_id': {r'$uuid': true},
+              'box_id': {r'$ref': 'box.id'},
+            },
+            'vary': {'other_id': 'x'},
+            'stored': {
+              'shelf.items': [
+                {
+                  'id': {r'$input': 'item_id'},
+                  'box': {r'$input': 'box_id'},
+                  'route': {r'$ref': 'box.route'},
+                },
+              ],
+            },
+          },
+        },
+        'failures': {
+          'list!too_long': {
+            'input': {'what': 'xxxxx'},
+          },
+          'submit.put!full': {
+            'after': ['item'],
+          },
+          'submit.put!sign_in#nobody': {'actor': 'anonymous'},
+          'submit.put!gone#no_box': {
+            'input': {
+              'item_id': {r'$uuid': true},
+              'box_id': 'none',
+              'other_id': {r'$omit': true},
+            },
+          },
+          'submit.put!gone': {
+            'input': {
+              'box_id': {r'$uuid': true},
+            },
+          },
+          'submit.put!same_box': {
+            'input': {
+              'box_id': {r'$ref': 'box.id'},
+              'other_id': {r'$ref': 'box.id'},
+            },
+          },
+        },
+      },
+    }),
+  ) as _Json;
+  change?.call(contract);
+  return contract;
+}
+
+enum _Actor { anonymous, clerk }
+
+class _Shelf implements BehaviourDriver<_Actor> {
+  _Shelf([this.fault]);
+
+  final String? fault;
+  final boxes = <String, String>{};
+  final items = <String, String>{};
+  final log = <String>[];
+  final notes = <String>[];
+
+  @override
+  Future<String?> credentials(_Actor actor) async => switch (actor) {
+    _Actor.anonymous => null,
+    _Actor.clerk => 'clerk',
+  };
+
+  /// Answers the queries of scenarios.
+  Future<Object?> query(String sql) async {
+    final match = RegExp(
+      r"^select (count\(\*\)|.*->'(\w+)'.*) from (\S+) stored where .*E'(.*)'::jsonb$",
+    ).firstMatch(sql)!;
+    final row = jsonDecode(match[4]!) as _Json;
+    final rows = switch (match[3]) {
+      'shelf.boxes' => [
+        for (final entry in boxes.entries)
+          {
+            'id': entry.value,
+            'code': entry.key,
+            'route': '/boxes/${entry.value}',
+          },
+      ],
+      'shelf.items' => [
+        for (final entry in items.entries)
+          {
+            'id': entry.key,
+            'box': entry.value.split(' ').first,
+            'route': '/boxes/${entry.value.split(' ').first}',
+          },
+      ],
+      _ => throw StateError('unknown table ${match[3]}'),
+    };
+    final found = rows.where(
+      (stored) => row.entries.every((e) => stored[e.key] == e.value),
+    );
+    final column = match[2];
+    return column == null
+        ? '${found.length}'
+        : jsonEncode([for (final row in found) row[column]]);
+  }
+
+  @override
+  Future<Object?> state(String operation, _Json input) async => {
+    'shelf.boxes': {...boxes},
+    'shelf.items': {...items},
+    'shelf.notes': [...notes],
+  };
+
+  CallResult _refuse(int status, String error) =>
+      (status: status, body: {'hint': error});
+
+  @override
+  Future<CallResult> call(String? credentials, String rpc, _Json body) async {
+    log.add('$credentials ${body['action'] ?? rpc}');
+    if (rpc == 'list') {
+      if ((body['what'] as String).length > 5) {
+        throw StateError('unreachable');
+      }
+      if (body['what'] != 'boxes') {
+        return _refuse(fault == 'another status' ? 400 : 414, 'too_long');
+      }
+      return (
+        status: 200,
+        body: {
+          'labels': {
+            for (final entry in boxes.entries)
+              entry.value: '${entry.key} · box',
+          },
+        },
+      );
+    }
+    if (credentials == null) return _refuse(401, 'sign_in');
+    final input = body['input'] as _Json;
+    if (body['action'] == 'add_box') {
+      if (boxes.containsKey(input['code'])) return _refuse(409, 'used_code');
+      final id = 'id${boxes.length}';
+      boxes[input['code'] as String] = id;
+      return (status: 200, body: {'navigate': '/boxes/$id'});
+    }
+    final box = input['box_id'] as String;
+    final item = input['item_id'] as String;
+    if (items[item] case final known?) {
+      return known == '$box ${input['other_id']}'
+          ? (status: 200, body: <String, dynamic>{})
+          : _refuse(409, 'used_code');
+    }
+    if (!boxes.containsValue(box)) {
+      if (fault == 'it writes before it refuses') items['lost'] = box;
+      return _refuse(404, fault == 'another error' ? 'full' : 'gone');
+    }
+    if (input['other_id'] == box) return _refuse(409, 'same_box');
+    if (fault != 'nothing is full' &&
+        items.values.any((known) => known.startsWith('$box '))) {
+      return _refuse(409, 'full');
+    }
+    if (fault == 'it stores nothing') {
+      return (status: 200, body: <String, dynamic>{});
+    }
+    if (fault == 'it also writes elsewhere') notes.add(item);
+    if (fault == 'a row is added twice') items['$item again'] = 'id99 x';
+    items[item] = fault == 'it stores another box'
+        ? 'id99 ${input['other_id']}'
+        : '$box ${input['other_id']}';
+
+    return (status: 200, body: <String, dynamic>{});
+  }
+}
+
+Future<Map<String, String>> _run(_Shelf shelf, [_Json? contract]) async {
+  final failures = <String, String>{};
+  for (final check in behaviourChecks(
+    contract ?? _contract(),
+    _options,
+    actors: _Actor.values,
+    named: (actor) => actor.name,
+    driver: shelf,
+    query: shelf.query,
+  )) {
+    try {
+      await check.run();
+    } on StateError catch (error) {
+      failures[check.name] = error.message;
+    }
+  }
+  return failures;
+}
+
+void main() {
+  test('every failure gets a check, and traits get their fixtures', () async {
+    final shelf = _Shelf();
+    expect(await _run(shelf), isEmpty);
+    final names = behaviourChecks(
+      _contract(),
+      _options,
+      actors: _Actor.values,
+      named: (actor) => actor.name,
+      driver: shelf,
+      query: shelf.query,
+    ).map((check) => check.name);
+    expect(
+      names,
+      containsAll([
+        'list: it can answer too_long',
+        'submit.put: it can answer full',
+        'submit.put: it can answer gone',
+        'submit.put: it can answer same_box',
+        'submit.put: it can answer gone#no_box',
+        'submit.put: it can answer sign_in#nobody',
+        'submit.put: it stores what it says, and nothing else',
+        'submit.put: its item_id cannot be used for something else',
+      ]),
+    );
+  });
+
+  test('a fixture makes what it refers to, once for each check', () async {
+    final shelf = _Shelf();
+    final check =
+        behaviourChecks(
+          _contract(),
+          _options,
+          actors: _Actor.values,
+          named: (actor) => actor.name,
+          driver: shelf,
+          query: shelf.query,
+        ).singleWhere(
+          (check) => check.name == 'submit.put: it can answer same_box',
+        );
+    await check.run();
+    expect(shelf.log, ['clerk add_box', 'clerk put']);
+    await check.run();
+    expect(shelf.boxes, hasLength(2));
+  });
+
+  test('another scope has its own records, and shares none', () async {
+    final shelf = _Shelf();
+    final contract = _contract((contract) {
+      ((contract['scenarios'] as _Json)['failures'] as _Json)
+        ..clear()
+        ..['submit.put!full'] = {
+          'after': ['item#other'],
+          'input': {
+            'box_id': {r'$ref': 'item#other.input.box_id'},
+            'other_id': {r'$ref': 'box.route'},
+          },
+        };
+    });
+    final check = behaviourChecks(
+      contract,
+      _options,
+      actors: _Actor.values,
+      named: (actor) => actor.name,
+      driver: shelf,
+      query: shelf.query,
+    ).singleWhere((check) => check.name == 'submit.put: it can answer full');
+    await check.run();
+    expect(shelf.boxes, hasLength(2));
+    expect(shelf.items, hasLength(1));
+  });
+
+  group('a fault fails its check:', () {
+    for (final (fault, check, message) in [
+      (
+        'another error',
+        'submit.put: it can answer gone',
+        'answered 404 full instead of gone',
+      ),
+      (
+        'another status',
+        'list: it can answer too_long',
+        'answered 400 too_long instead of 414',
+      ),
+      (
+        'it writes before it refuses',
+        'submit.put: it can answer gone',
+        'changed something',
+      ),
+      ('nothing is full', 'submit.put: it can answer full', 'answered 200'),
+      (
+        'it also writes elsewhere',
+        'submit.put: it stores what it says, and nothing else',
+        'changed shelf.notes, which its fixture does not say',
+      ),
+      (
+        'a row is added twice',
+        'submit.put: it stores what it says, and nothing else',
+        'added 2 rows to shelf.items instead of 1',
+      ),
+    ]) {
+      test(fault, () async {
+        final failures = await _run(_Shelf(fault));
+        expect(failures, contains(check));
+        expect(failures[check], contains(message));
+      });
+    }
+
+    for (final (fault, message) in [
+      ('it stores another box', 'stored 0 rows in shelf.items like'),
+      ('it stores nothing', 'added 0 rows to shelf.items instead of 1'),
+    ]) {
+      test(fault, () async {
+        expect(
+          (await _run(
+            _Shelf(fault),
+          ))['submit.put: it stores what it says, and nothing else'],
+          contains(message),
+        );
+      });
+    }
+
+    test('nothing can read what is stored', () async {
+      final check = behaviourChecks(
+        _contract(),
+        _options,
+        actors: _Actor.values,
+        named: (actor) => actor.name,
+        driver: _Shelf(),
+      ).firstWhere((check) => check.name.contains('stores'));
+      await expectLater(
+        check.run(),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            contains('The scenarios need a query'),
+          ),
+        ),
+      );
+    });
+
+    test('a fixture that leaves no row', () async {
+      final contract = _contract((contract) {
+        final fixtures = (contract['scenarios'] as _Json)['fixtures'] as _Json;
+        (fixtures['box'] as _Json)['outputs']['id']['where'] = {'code': 'x'};
+      });
+      expect(
+        (await _run(_Shelf(), contract))['submit.put: it can answer full'],
+        'Fixture box finds 0 rows in shelf.boxes for id.',
+      );
+    });
+
+    test('a fixture that does not succeed', () async {
+      final contract = _contract((contract) {
+        final fixtures = (contract['scenarios'] as _Json)['fixtures'] as _Json;
+        (fixtures['box'] as _Json)['input'] = {'code': 'same'};
+      });
+      expect(
+        (await _run(_Shelf(), contract))['submit.put: it can answer full'],
+        'Fixture box got 409 {"hint":"used_code"} from submit.',
+      );
+    });
+  });
+
+  test('an error stays declared when nothing causes it any more', () {
+    final contract = _contract((contract) {
+      ((contract['scenarios'] as _Json)['failures'] as _Json).remove(
+        'submit.put!same_box',
+      );
+    });
+    expect(
+      DbContract.fromJson(encodeSnapshot(contract), _options).declaredErrors,
+      contains('submit.put!same_box'),
+    );
+    expect(
+      contractGaps(contract, _options)['submit.put']!['scenarios'],
+      'Nothing causes same_box.',
+    );
+  });
+
+  test('a shared error counts once, whoever answers with it', () {
+    final contract = DbContract.fromJson(encodeSnapshot(_contract()), _options);
+    expect(contract.declaredErrors, contains('*!sign_in'));
+    expect(
+      contract.validateError('list', <String, dynamic>{}, 401, {
+        'code': 'PT401',
+        'message': 'Sign in',
+        'hint': 'sign_in',
+      }),
+      '*!sign_in',
+    );
+    expect(
+      contract.unexercised(['submit.put!full']),
+      containsAll(['*!sign_in', 'submit.put!gone']),
+    );
+  });
+
+  test('coverage names an error that nothing causes', () {
+    Map<String, Map<String, String>> gaps(_Json contract) =>
+        contractGaps(contract, _options);
+    expect(
+      gaps(_contract()).values.any((gap) => gap.containsKey('scenarios')),
+      isFalse,
+    );
+    final contract = _contract((contract) {
+      ((contract['operationErrors'] as _Json)['submit.put'] as List).add(
+        'too_long',
+      );
+      ((contract['scenarios'] as _Json)['fixtures']
+              as _Json)['item']['operation'] =
+          'submit.add_box';
+    });
+    expect(
+      gaps(contract)['submit.put']!['scenarios'],
+      'No fixture calls it. Nothing causes too_long.',
+    );
+    expect(
+      gaps(
+        _contract((contract) {
+          (((contract['scenarios'] as _Json)['fixtures'] as _Json)['item']
+                  as _Json)
+              .remove('stored');
+        }),
+      )['submit.put']!['scenarios'],
+      'Nothing says what it stores.',
+    );
+  });
+
+  group('configuration mistakes are refused:', () {
+    void fixture(_Json contract, String name, _Json config) =>
+        ((contract['scenarios'] as _Json)['fixtures'] as _Json)[name] = config;
+    _Json item(_Json contract) =>
+        ((contract['scenarios'] as _Json)['fixtures'] as _Json)['item']
+            as _Json;
+    _Json failures(_Json contract) =>
+        (contract['scenarios'] as _Json)['failures'] as _Json;
+    for (final (name, change, message)
+        in <(String, void Function(_Json), String)>[
+          (
+            'an unknown section',
+            (c) => (c['scenarios'] as _Json)['setup'] = 'select 1',
+            'Unknown scenarios setup',
+          ),
+          (
+            'an unknown operation',
+            (c) => item(c)['operation'] = 'submit.drop',
+            'unknown operation submit.drop',
+          ),
+          (
+            'a failure of an unknown operation',
+            (c) => failures(c)['submit.drop!gone'] = <String, dynamic>{},
+            'unknown operation submit.drop',
+          ),
+          (
+            'an undeclared error',
+            (c) => failures(c)['submit.put!lost'] = <String, dynamic>{},
+            'undeclared error',
+          ),
+          (
+            'an unknown fixture',
+            (c) => item(c)['input']['box_id'] = {r'$ref': 'crate.id'},
+            'unknown fixture crate',
+          ),
+          (
+            'an unknown output',
+            (c) => item(c)['input']['box_id'] = {r'$ref': 'box.key'},
+            'unknown box.key',
+          ),
+          (
+            'an unknown input',
+            (c) => item(c)['input']['box_id'] = {r'$ref': 'box.input.key'},
+            'unknown box.input.key',
+          ),
+          (
+            'a malformed reference',
+            (c) => item(c)['input']['box_id'] = {r'$ref': 'box'},
+            'Unsupported reference box',
+          ),
+          (
+            'an unknown template',
+            (c) => item(c)['input']['box_id'] = {r'$sql': 'select 1'},
+            r'unsupported template $sql',
+          ),
+          (
+            'a fixture after an unknown one',
+            (c) => failures(c)['submit.put!full']['after'] = ['crate'],
+            'unknown fixture crate',
+          ),
+
+          (
+            'a fixture that needs itself',
+            (c) => item(c)['input']['box_id'] = {r'$ref': 'item.input.item_id'},
+            'needs itself',
+          ),
+          (
+            'an output that needs its own reader',
+            (c) => fixture(c, 'box', {
+              'operation': 'submit.add_box',
+              'input': {'code': 'x'},
+              'outputs': {
+                for (final name in ['id', 'route'])
+                  name: {
+                    'table': 'shelf.boxes',
+                    'where': {
+                      'code': {r'$ref': 'item.input.item_id'},
+                    },
+                    'column': 'id',
+                  },
+              },
+            }),
+            'needs itself',
+          ),
+          (
+            'an unknown actor',
+            (c) => failures(c)['submit.put!full']['actor'] = 'visitor',
+            'unknown actor',
+          ),
+          (
+            'a malformed failure',
+            (c) => failures(c)['submit.put'] = <String, dynamic>{},
+            'Unsupported failure submit.put',
+          ),
+          (
+            'a table that is not a name',
+            (c) => item(c)['stored'] = {'items; drop table x': <Object>[]},
+            'unsupported table',
+          ),
+          (
+            'an unknown stored input',
+            (c) =>
+                item(c)['stored']['shelf.items'][0]['id'] = {r'$input': 'key'},
+            'stores an unknown input key',
+          ),
+          (
+            'an unknown stored output',
+            (c) =>
+                item(c)['stored']['shelf.items'][0]['id'] = {r'$output': 'id'},
+            'stores an unknown output id',
+          ),
+          (
+            'an input that is left out of a fixture',
+            (c) => item(c)['input']['box_id'] = {r'$omit': true},
+            r'unsupported template $omit',
+          ),
+          (
+            'an output that names no column',
+            (c) => fixture(c, 'box', {
+              'operation': 'submit.add_box',
+              'input': {'code': 'x'},
+              'outputs': {
+                for (final name in ['id', 'route'])
+                  name: {'table': 'shelf.boxes', 'where': <String, dynamic>{}},
+              },
+            }),
+            'unsupported output',
+          ),
+          (
+            'an output of something that is not a table',
+            (c) => fixture(c, 'box', {
+              'operation': 'submit.add_box',
+              'input': {'code': 'x'},
+              'outputs': {
+                for (final name in ['id', 'route'])
+                  name: {
+                    'table': 'boxes; drop table x',
+                    'where': <String, dynamic>{},
+                    'column': 'id',
+                  },
+              },
+            }),
+            'unsupported output',
+          ),
+          (
+            'a template where a call is varied',
+            (c) => item(c)['vary'] = {
+              'other_id': {r'$uuid': true},
+            },
+            'varies its input with a template',
+          ),
+        ]) {
+      test(name, () {
+        expect(
+          () => readScenarios(_contract(change), _options),
+          throwsA(
+            isA<FormatException>().having(
+              (error) => error.message,
+              'message',
+              contains(message),
+            ),
+          ),
+        );
+      });
+    }
+  });
+
+  test('schemas come from several producers with names of their own', () {
+    _Json schemas(String name) => {
+      'schemas': {
+        name: {'type': 'string'},
+      },
+    };
+    expect(
+      (mergeSnapshot([schemas('A'), schemas('B')])['schemas'] as _Json).keys,
+      ['A', 'B'],
+    );
+    expect(
+      () => mergeSnapshot([schemas('A'), schemas('A')]),
+      throwsFormatException,
+    );
+  });
+
+  group('failure sites', () {
+    final sites = readFailureSites(
+      jsonEncode([
+        {'function': 'shelf.put', 'line': 4, 'error': 'gone'},
+        {'function': 'shelf.put', 'line': 9, 'error': 'full'},
+        {'function': 'shelf.put', 'line': 12, 'error': 'full'},
+      ]),
+    );
+    _Json refusal(int line) => {
+      'details':
+          'PL/pgSQL function ui.fail(text,text) line 8 at GET DIAGNOSTICS\n'
+          "SQL statement \"SELECT ui.fail('full')\"\n"
+          'PL/pgSQL function shelf.put(jsonb,uuid) line $line at PERFORM\n'
+          'PL/pgSQL function api.submit(text,jsonb) line 20 at RETURN',
+    };
+
+    test('come from the details of a traced refusal', () {
+      expect(failureSiteOf(refusal(9), 'ui.fail'), 'shelf.put line 9');
+      for (final body in [
+        null,
+        'text',
+        <String, dynamic>{},
+        {'details': null},
+        {'details': 'something else'},
+      ]) {
+        expect(failureSiteOf(body, 'ui.fail'), isNull);
+      }
+    });
+
+    test('are unreached until each was, or has a reason', () {
+      const reached = {'shelf.put line 4', 'shelf.put line 9'};
+      expect(unreachedFailures(sites, reached), ['shelf.put line 12: full']);
+      expect(
+        unreachedFailures(
+          sites,
+          reached,
+          accepted: {'shelf.put: full': 'A race.'},
+        ),
+        isEmpty,
+      );
+      expect(
+        unreachedFailures(
+          sites,
+          reached,
+          accepted: {'shelf.put: full': ' ', 'shelf.put: gone': 'Once.'},
+        ),
+        [
+          'shelf.put: full needs a reason',
+          'shelf.put: gone is accepted, and was reached or is gone',
+        ],
+      );
+      expect(
+        unreachedFailures(sites, {...reached, 'shelf.put line 12'}),
+        isEmpty,
+      );
+    });
+
+    test('have to name their error', () {
+      expect(
+        () => readFailureSites([
+          {'function': 'shelf.put', 'line': 4, 'error': null},
+        ]),
+        throwsFormatException,
+      );
+      for (final name in ['fail', 'ui.fail()', 'ui.fail; drop table x']) {
+        expect(() => failureSitesSql(name), throwsFormatException);
+        expect(() => traceFailuresSql(name), throwsFormatException);
+      }
+    });
+  });
+
+  test('rows are counted by their values, however they are written', () {
+    expect(
+      storedRowsSql('shelf.items', {'name': r"it's \ here"}),
+      r"select count(*) from shelf.items stored where to_jsonb(stored) @> E'{"
+      r'"name":"it'
+      r"''s \\\\ here"
+      r'"}'
+      "'::jsonb",
+    );
+    expect(() => storedRowsSql('items', const {}), throwsFormatException);
+  });
+
+  test('actors and role schemas follow from the database', () {
+    final merged = mergeSnapshot([
+      {
+        'databaseRoles': ['finance', 'viewer'],
+      },
+      {
+        'anonymousActor': 'anonymous',
+        'schemas': {
+          'SignIn': {
+            'type': 'object',
+            'properties': {
+              'role': {r'$databaseRoles': true},
+            },
+          },
+        },
+      },
+    ]);
+    expect(merged['actors'], ['anonymous', 'finance', 'viewer']);
+    expect(merged.containsKey('anonymousActor'), isFalse);
+    expect((merged['schemas'] as _Json)['SignIn']['properties']['role'], {
+      'type': 'string',
+      'enum': ['finance', 'viewer'],
+    });
+    for (final sections in [
+      [
+        {'anonymousActor': 'anonymous'},
+      ],
+      [
+        {
+          'databaseRoles': ['viewer'],
+          'anonymousActor': 'anonymous',
+          'actors': ['viewer'],
+        },
+      ],
+    ]) {
+      expect(() => mergeSnapshot(sections), throwsFormatException);
+    }
+  });
+
+  test('several contracts share one call class', () async {
+    final settings = ContractOptions.fromJson({
+      'schema': 'shelf',
+      'callerRole': 'web',
+      'typedCalls': true,
+      'callImport': 'package:shop/rpc_call.dart',
+    });
+    final source = generateDartContract({
+      ..._contract(),
+      'responses': {'list': 'Boxes'},
+      'schemas': {
+        'Boxes': {'type': 'object'},
+      },
+    }, settings);
+    expect(source, startsWith('// Generated by'));
+    expect(source, contains("import 'package:shop/rpc_call.dart';"));
+    expect(source, contains("export 'package:shop/rpc_call.dart';"));
+    expect(source, isNot(contains('final class RpcCall<T>')));
+    expect(
+      rpcCallSource,
+      allOf(contains('final class RpcCall<T>'), isNot(contains('import'))),
+    );
+    expect(
+      () => generateDartContract(
+        _contract(),
+        ContractOptions.fromJson({
+          'schema': 'shelf',
+          'callerRole': 'web',
+          'callImport': 'package:shop/rpc_call.dart',
+        }),
+      ),
+      throwsFormatException,
+    );
+  });
+
+  test('the adapters refuse names that are not names', () {
+    for (final name in ['a; drop table b', "a'b", 'a b']) {
+      expect(
+        () => scenarioSnapshotSql(fixtures: name, failures: 'ui.failures'),
+        throwsFormatException,
+      );
+      expect(
+        () => scenarioSnapshotSql(fixtures: 'ui.fixtures', failures: name),
+        throwsFormatException,
+      );
+      expect(() => nodeSnapshotSql(name), throwsFormatException);
+    }
+  });
+}

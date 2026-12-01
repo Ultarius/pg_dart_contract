@@ -18,7 +18,7 @@ Any other SQL or committed file can supply the same section: `{"actions": {"pay"
 
 - **`inputClass`** of a dispatcher generates an input for every action, as variants of one sealed class. A required constant is filled in. One with a boolean stays an argument, because that usually records consent. `inputPrefix` keeps two dispatchers with the same action apart.
 - **Enums** that have the same values in every input are shared and named after their property. Otherwise each is named after its own input.
-- **`typedCalls`** gives every `RpcCall` the type of its declared response: `call.decode(json)`. A dispatcher RPC decodes the response of the action it is given, and is a `RpcCall<Object>` when those differ.
+- **`typedCalls`** gives every `RpcCall` the type of its declared response: `call.decode(json)`. For several contracts in one app, `callImport` names the library with their shared `RpcCall<T>`. `rpcCallSource` is that class, so an app does not depend on this package. A dispatcher RPC decodes the response of the action it is given, and is a `RpcCall<Object>` when those differ.
 - **`nestedNodes.nodeClass`** generates a sealed class of the declared nodes, and a function that lists every node of a response.
 
 ## Errors
@@ -42,6 +42,8 @@ Traits state what holds beyond shapes. Name the `actors` a project tests with. `
 ```dart
 roleSnapshotSql(const RoleSource.check('auth.members', 'member_role'));
 ```
+
+With `"anonymousActor": "anonymous"` in place of `actors`, they are that one and the roles. A schema that says `{"$databaseRoles": true}` gets them as its values.
 
 A constraint has to list the roles, such as `role in ('a', 'b')`, and several allow what they have in common. Any other condition on that column is refused, and a view can list the roles instead. Every role then needs an actor, and one actor can be without a role. `roleFields`, such as `["SignIn.role"]`, lists responses that must allow the same roles. Declare for each operation:
 
@@ -67,6 +69,44 @@ for (final check in behaviourChecks(
 ```
 
 A project writes one `BehaviourDriver` and a fixture for each operation. Its `credentials` switches over the actor enum, so a new actor does not compile until it is handled. It is called before any state is compared, so signing in may write. Missing, borrowed and expired credentials fail, because each would look like a refusal. A missing fixture fails. `stateSnapshotSql` compares whole tables of a disposable database. Excluding a partitioned table also excludes its descendant partitions.
+
+## Scenarios
+
+Shapes and traits do not say how to cause an error, or what a call leaves behind. A project declares that as data, and gets a check for each:
+
+```sql
+create temp view fixtures as select name, operation, input::jsonb, outputs::jsonb, vary::jsonb, stored::jsonb from (values
+  ('lot', 'submit.receive_lot', '{"code":{"$unique":"L"},"quantity":20}', '{"id":{"table":"stock.lots","where":{"code":{"$input":"code"}},"column":"id"}}',
+    null, '{"stock.lots":[{"id":{"$output":"id"},"code":{"$input":"code"},"quantity":20}]}'),
+  ('reservation', 'submit.reserve', '{"key":{"$uuid":true},"lot_id":{"$ref":"lot.id"},"quantity":6}', null,
+    '{"quantity":5}', '{"stock.reservations":[{"id":{"$input":"key"},"quantity":6}]}')
+) as f(name, operation, input, outputs, vary, stored);
+create temp view failures as select operation, error, name, actor, input::jsonb, after from (values
+  ('submit.reserve', 'insufficient_stock', null, null, '{"quantity":21}', null),
+  ('submit.reserve', 'lot_reserved', null, null, '{}', array['reservation'])
+) as f(operation, error, name, actor, input, after);
+```
+
+```dart
+scenarioSnapshotSql(fixtures: 'fixtures', failures: 'failures');
+```
+
+- **A fixture** is a call that succeeds. `behaviourChecks` uses it for the traits of its operation, with `vary` for other values under the same key. Of several, it takes the first by name.
+- **`stored`** gives the rows that the call adds, by table, and `{}` says that it adds none. Its check counts them through `query`, and expects no others in those tables. No other table may change when `state` is a map by table, such as of `stateSnapshotSql`.
+- **A failure** gives the values that differ from that fixture, and `{"$omit": true}` leaves one out. `name` keeps several ways apart, and `actor` is who calls it when that is not the one that may. Its check expects the error and its status, and that nothing changed.
+- **`{"$ref": "lot.id"}`** calls the fixture `lot` first. `lot.input.code` is what it was called with. `lot#other.id` makes a second one, with records of its own. `after` names fixtures that only have to exist.
+- **`outputs`** read the `column` of the one row of `table` that has the values of `where`. A test view can serve as the table.
+- **`{"$unique": "L"}`** and **`{"$uuid": true}`** are new every time, so checks share no records.
+
+Everything is set up through the API itself, so a database needs no functions for tests. Read temporary views in one session, such as a transaction that is rolled back, and no database keeps them either.
+
+Scenarios never declare an error. Each belongs to the list of its operation, or to the shared `*`, and stays there when its last scenario goes. `contractGaps` then reports it as `scenarios`, and the check of a declared error fails when it cannot be caused. With `requireDeclared`, any other error fails. `unexercised` holds a shared error once, as `*!sign_in_required`, whichever operation answers with it. Race conditions and calculations over several steps still need tests of their own.
+
+`nodeSnapshotSql` reads the nodes of nested responses from a view with a `type`, `name` and `schema`.
+
+### Failures that nobody declared
+
+A list can leave out a failure that the database has. `failureSitesSql('ui.fail')` lists every call of the function that refuses requests. On a disposable database, `traceFailuresSql` makes that function name its caller in the `details` of an answer, which `failureSiteOf` reads. `unreachedFailures` then lists the calls that no check has reached. An accepted one needs a reason, and is listed again once it was reached or is gone.
 
 ## Coverage
 

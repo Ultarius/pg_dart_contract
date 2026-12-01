@@ -32,6 +32,11 @@ final class Operation {
   /// How responses, coverage and error messages refer to it.
   String get id => action == null ? rpc : '$rpc.$action';
 
+  /// What to send to [rpc] for [input].
+  Json body(Json input) => dispatcher == null
+      ? input
+      : {dispatcher!.key: action, dispatcher!.input: input};
+
   /// The generated input class.
   String get inputName =>
       dartName('${dispatcher!.inputPrefix}_${action}_input', upper: true);

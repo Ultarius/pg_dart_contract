@@ -697,6 +697,7 @@ void main() {
       expect(
         DbContract.fromJson(encodeSnapshot(_desk()), _options).declaredErrors,
         {
+          '*!sign_in',
           'act.book_room!room_taken',
           'act.book_room!too_many_guests',
           'ask.free_rooms!closed_day',

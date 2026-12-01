@@ -3,20 +3,59 @@ import 'dart:io';
 
 import 'options.dart';
 
-/// Each producer owns its top-level sections. Losing live metadata to a local
-/// declaration would make the drift check compare against the wrong contract.
+/// Each producer owns its top-level sections, and each of the schemas it adds. Losing live
+/// metadata to a local declaration would make the drift check compare against the wrong
+/// contract.
 Json mergeSnapshot(Iterable<Json> sections) {
   final merged = <String, dynamic>{'version': 1};
   for (final section in sections) {
     for (final entry in section.entries) {
+      if (entry.key == 'schemas' && merged['schemas'] is Json) {
+        final schemas = merged['schemas'] as Json;
+        for (final name in (entry.value as Json).keys) {
+          if (schemas.containsKey(name)) {
+            throw FormatException('Duplicate schema $name');
+          }
+        }
+        merged['schemas'] = {...schemas, ...entry.value as Json};
+        continue;
+      }
       if (merged.containsKey(entry.key)) {
         throw FormatException('Duplicate snapshot section ${entry.key}');
       }
       merged[entry.key] = entry.value;
     }
   }
-  return _sortJson(merged) as Json;
+  return _sortJson(_withRoles(merged)) as Json;
 }
+
+/// Fills in what follows from the roles of the database: the actors, when only
+/// `anonymousActor` is declared, and each schema that says `{"$databaseRoles": true}`.
+Json _withRoles(Json merged) {
+  Object? fill(Object? value) {
+    if (value is List) return value.map(fill).toList();
+    if (value is! Json) return value;
+    if (value.containsKey(r'$databaseRoles')) {
+      return {'type': 'string', 'enum': _roles(merged)};
+    }
+    return {for (final entry in value.entries) entry.key: fill(entry.value)};
+  }
+
+  final anonymous = merged['anonymousActor'];
+  if (anonymous != null && merged.containsKey('actors')) {
+    throw const FormatException('The actors follow from anonymousActor');
+  }
+  return {
+    ...merged,
+    if (merged['schemas'] case final schemas?) 'schemas': fill(schemas),
+    if (anonymous != null) 'actors': [anonymous, ..._roles(merged)],
+  }..remove('anonymousActor');
+}
+
+List<Object?> _roles(Json merged) => switch (merged['databaseRoles']) {
+  final List roles => roles,
+  _ => throw const FormatException('The database publishes no roles'),
+};
 
 String encodeSnapshot(Json snapshot) =>
     '${const JsonEncoder.withIndent('  ').convert(_sortJson(snapshot))}\n';

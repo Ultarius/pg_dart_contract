@@ -57,6 +57,28 @@ create table desk_private.audit_segment partition of desk_private.audit_log
 create table desk_private.audit_leaf partition of desk_private.audit_segment
   for values from (0) to (10);
 
+create view desk_private.fixtures as
+select name, operation, input::jsonb, outputs::jsonb, null::jsonb as vary, stored::jsonb from (values
+  ('booking', 'act.book_room', '{"guests":1,"room":null}', '{"id":{"table":"desk_private.bookings","where":{"room":{"$input":"room"}},"column":"id"}}', '{"desk_private.bookings":[{"note":null}]}'),
+  ('closing', 'act.close_desk', '{}', null, null)) as f(name, operation, input, outputs, stored);
+create view desk_private.failures as
+select operation, error, name, actor, input::jsonb, after from (values
+  ('act.book_room', 'room_taken', null, null, null, array['booking']),
+  ('act.book_room', 'sign_in', 'guest', 'visitor', '{"guests":2}', null)) as f(operation, error, name, actor, input, after);
+create function desk_private.fail(p_error text, p_message text default null) returns void language plpgsql stable as $$
+begin raise exception using errcode = 'PT409', hint = p_error, message = coalesce(p_message, 'Refused'); end $$;
+-- The details name the second call by its line.
+create function desk_private.refuse(p_second boolean) returns void language plpgsql as $$
+begin
+  if not p_second then perform desk_private.fail('closed_day'); end if;
+  -- desk_private.fail('commented')
+  if p_second
+  then
+    perform desk_private.fail( 'room_taken', 'It''s taken, (sorry)');
+  end if;
+end $$;
+create view desk_private.nodes as select 'text' as type, 'TextNode' as name, '{"type":"object"}'::jsonb as schema;
+
 create function desk_api.act(p_do text, p_with jsonb) returns jsonb language plpgsql as $$
 begin
   if p_do = 'close_desk' and current_user <> 'desk_visitor' then

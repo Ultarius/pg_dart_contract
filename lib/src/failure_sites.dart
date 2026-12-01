@@ -1,0 +1,150 @@
+import 'dart:convert';
+
+import 'options.dart';
+
+/// One call of the function that refuses requests, such as `ui.fail('gone')`.
+final class FailureSite {
+  const FailureSite(this.function, this.line, this.error);
+
+  final String function;
+  final int line;
+  final String error;
+
+  /// The same however far down the function it is.
+  String get name => '$function: $error';
+
+  @override
+  String toString() => '$function line $line: $error';
+}
+
+/// Lists every call of [function] in PL/pgSQL, as one JSON value for [readFailureSites]. Its
+/// first argument has to be the code itself. A call that computes it, or that is made in
+/// another language, is listed as one that cannot be read.
+String failureSitesSql(String function) {
+  final name = _function(function);
+  final call = '${name.replaceAll('.', r'\.')}\\s*\\(';
+  return '''
+select coalesce(jsonb_agg(jsonb_build_object('function', function, 'line', line, 'error', error)
+  order by function, line, error), '[]')
+from (
+  select n.nspname || '.' || p.proname as function, source.line,
+    case when l.lanname = 'plpgsql' then (regexp_match(found[1], '^\\s*''([A-Za-z0-9_.-]+)''\\s*[,)]'))[1] end as error
+  from pg_proc p
+  join pg_namespace n on n.oid = p.pronamespace
+  join pg_language l on l.oid = p.prolang
+  -- PL/pgSQL counts from the text behind the opening quotes.
+  cross join lateral regexp_split_to_table(coalesce(p.prosrc, ''), '\\n') with ordinality as source(text, line)
+  cross join lateral regexp_matches(regexp_replace(source.text, '--.*\$', ''), '$call(.*?)(?=$call|\$)', 'g') found
+  where p.oid <> '$name'::regproc and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
+) sites;
+''';
+}
+
+/// Reads the result of [failureSitesSql].
+List<FailureSite> readFailureSites(Object? json) => [
+  for (final site in (json is String ? jsonDecode(json) : json) as List)
+    switch (site as Json) {
+      {
+        'function': final String function,
+        'line': final int line,
+        'error': final String error,
+      } =>
+        FailureSite(function, line, error),
+      _ => throw FormatException(
+        'The failure in ${site['function']} line ${site['line']} does not name its error',
+      ),
+    },
+];
+
+/// Makes [function] say where it was called from, in the `details` of the answer. Only for a
+/// disposable database, and [on] false takes it back. The function keeps its identity, so
+/// its grants and the plans that use it stay valid.
+String traceFailuresSql(String function, {bool on = true}) {
+  final name = _function(function);
+  final [schema, bare] = name.split('.');
+  final original = '$schema.${bare}_untraced';
+  return on
+      ? '''
+do \$trace\$
+declare
+  target regprocedure := '$name'::regproc::regprocedure;
+  definition text := pg_get_functiondef(target);
+  header text := substr(definition, 1, strpos(definition, E'\\nAS ') - 1);
+  names text := (select string_agg(format('\$%s', i), ', ') from generate_series(1, (select pronargs from pg_proc where oid = target)) i);
+  grantee regrole;
+begin
+  if to_regproc('$original') is not null then return; end if;
+  execute replace(definition, '$name(', '$original(');
+  for grantee in select acl.grantee::regrole from pg_proc p, aclexplode(p.proacl) acl
+    where p.oid = target and acl.grantee <> 0 and acl.privilege_type = 'EXECUTE' loop
+    execute format('grant execute on function $original to %s', grantee);
+  end loop;
+  execute header || format(E'\\nAS \$body\$
+declare
+  context text;
+  state text;
+  hint text;
+  message text;
+begin
+  get diagnostics context = pg_context;
+  begin
+    perform $original(%s);
+  exception when others then
+    get stacked diagnostics state = returned_sqlstate, hint = pg_exception_hint, message = message_text;
+    raise exception using errcode = state, hint = hint, message = message, detail = context;
+  end;
+end \$body\$', names);
+end \$trace\$;
+'''
+      : '''
+do \$trace\$
+begin
+  if to_regproc('$original') is null then return; end if;
+  execute replace(pg_get_functiondef('$original'::regproc), '$original(', '$name(');
+  drop function $original;
+end \$trace\$;
+''';
+}
+
+/// The site a traced refusal came from, as `schema.function line 12`, or null without one.
+String? failureSiteOf(Object? body, String function) {
+  if (body is! Json) return null;
+  final details = body['details'];
+  if (details is! String) return null;
+  for (final match in RegExp(
+    r'PL/pgSQL function ([^\s(]+)\([^)]*\) line (\d+)',
+  ).allMatches(details)) {
+    if (match[1] != function) return '${match[1]} line ${match[2]}';
+  }
+  return null;
+}
+
+/// The [sites] that [reached] leaves out, which holds results of [failureSiteOf]. A site in
+/// [accepted], by its [FailureSite.name], needs a reason. One that was reached after all, or
+/// that no longer exists, is listed too.
+List<String> unreachedFailures(
+  List<FailureSite> sites,
+  Set<String> reached, {
+  Map<String, String> accepted = const {},
+}) {
+  bool wasReached(FailureSite site) =>
+      reached.contains('${site.function} line ${site.line}');
+  final names = {
+    for (final site in sites)
+      if (!wasReached(site)) site.name,
+  };
+  return [
+    for (final site in sites)
+      if (!wasReached(site) && !accepted.containsKey(site.name)) '$site',
+    for (final MapEntry(key: name, value: reason) in accepted.entries)
+      if (!names.contains(name))
+        '$name is accepted, and was reached or is gone'
+      else if (reason.trim().isEmpty)
+        '$name needs a reason',
+  ];
+}
+
+String _function(String name) =>
+    RegExp(r'^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$').hasMatch(name)
+    ? name
+    : throw FormatException('Unsupported function $name');

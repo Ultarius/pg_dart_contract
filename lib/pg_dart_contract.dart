@@ -1,4 +1,12 @@
 export 'src/options.dart' hide Json;
+export 'src/scenarios.dart'
+    show
+        ScenarioFailure,
+        ScenarioFixture,
+        Scenarios,
+        readScenarios,
+        storedRowsSql;
+export 'src/failure_sites.dart';
 export 'src/generator.dart';
 export 'src/adapters.dart';
 export 'src/behaviour.dart';

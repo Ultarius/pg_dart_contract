@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'operations.dart';
 import 'options.dart';
+import 'scenarios.dart';
 import 'traits.dart';
 
 /// The answer to a call, with its decoded body.
@@ -43,8 +44,12 @@ final class BehaviourCheck {
   final Future<void> Function() run;
 }
 
-/// The checks for every declared trait. An operation without the fixture it needs gets a
-/// check that fails, so a new trait cannot go untested.
+/// The checks for every declared trait, and for every failure a project declares. An
+/// operation without the fixture it needs gets a check that fails, so a new trait cannot go
+/// untested. [fixtures] come before those of the scenarios. [query] runs SQL that returns
+/// one value, which finding what a fixture made and checking what it stores need. Those checks
+/// also expect that no other table changes when [BehaviourDriver.state] is a map by table, such as of
+/// [stateSnapshotSql].
 ///
 /// [actors] are the values of the generated enum, and [named] gives their wire values.
 List<BehaviourCheck> behaviourChecks<A extends Object>(
@@ -53,8 +58,14 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
   required List<A> actors,
   required String Function(A actor) named,
   required BehaviourDriver<A> driver,
-  required Map<String, BehaviourFixture> fixtures,
+  Map<String, BehaviourFixture> fixtures = const {},
+  Future<Object?> Function(String sql)? query,
 }) {
+  final scenarios = readScenarios(contract, options);
+  final operations = {
+    for (final operation in readOperations(contract, options))
+      operation.id: operation,
+  };
   final traits = readTraits(contract, options);
   final unknown = fixtures.keys.where((id) => !traits.containsKey(id));
   if (unknown.isNotEmpty) {
@@ -69,18 +80,56 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
       'The contract has the actors ${declaredActors.join(', ')}, and not ${byName.keys.join(', ')}',
     );
   }
+  final statuses = options.errors == null
+      ? const <String, int>{}
+      : readErrors(contract, options);
+  late final Map<String, _Checks<A>> checks;
+  Future<Object?> ask(String sql) => query == null
+      ? throw StateError('The scenarios need a query.')
+      : query(sql);
+  ScenarioWorld world() => ScenarioWorld(
+    scenarios,
+    operations,
+    (operation, rpc, body) async => driver.call(
+      await checks[operation]!._credentials(checks[operation]!._scenarioActor),
+      rpc,
+      body,
+    ),
+    ask,
+  );
+  checks = {
+    for (final operation in operations.values)
+      operation.id: _Checks(
+        operation,
+        traits[operation.id] ?? const Traits(),
+        {for (final name in declaredActors) name: byName[name]!},
+        readAnonymous(contract),
+        options,
+        driver,
+        fixtures[operation.id] ??
+            switch (scenarios.example(operation.id)) {
+              null => null,
+              final fixture => BehaviourFixture(
+                () => world().input(operation.id),
+                vary: fixture.vary == null
+                    ? null
+                    : (input) => {...input, ...fixture.vary!},
+              ),
+            },
+      ),
+  };
   return [
-    for (final operation in readOperations(contract, options))
-      if (traits[operation.id] case final declared?)
-        ..._Checks(
-          operation,
-          declared,
-          {for (final name in declaredActors) name: byName[name]!},
-          readAnonymous(contract),
-          options,
-          driver,
-          fixtures[operation.id],
-        ).all(),
+    for (final check in checks.values) ...check.all(),
+    for (final operation in operations.keys)
+      if (scenarios.example(operation) case final fixture?
+          when fixture.stored != null)
+        checks[operation]!.stored(fixture, world, ask),
+    for (final failure in scenarios.failures)
+      checks[failure.operation]!.failure(
+        failure,
+        statuses[failure.error],
+        () => world().input(failure.operation, failure),
+      ),
   ];
 }
 
@@ -208,12 +257,80 @@ final class _Checks<A extends Object> {
     }
   }
 
+  BehaviourCheck failure(
+    ScenarioFailure failure,
+    int? status,
+    Future<Json> Function() prepare,
+  ) => BehaviourCheck(
+    '$id: it can answer ${failure.id.split('!').last}',
+    () async {
+      final input = await prepare();
+      final call = await _caller(failure.actor ?? _scenarioActor);
+      await _unchanged(input, () async {
+        final result = await call(input);
+        _refused(result, failure.error, 'in its scenario');
+        if (result.status != status) {
+          _fail('answered ${_describe(result)} instead of $status');
+        }
+      });
+    },
+  );
+
+  BehaviourCheck stored(
+    ScenarioFixture fixture,
+    ScenarioWorld Function() newWorld,
+    Future<Object?> Function(String sql) ask,
+  ) =>
+      BehaviourCheck('$id: it stores what it says, and nothing else', () async {
+        Future<int> count(String sql) async => int.parse('${await ask(sql)}');
+        final world = newWorld();
+        final input = await world.input(id);
+        final call = await _caller(_scenarioActor);
+        final tables = fixture.stored!.keys;
+        Future<Map<String, int>> sizes() async => {
+          for (final table in tables)
+            table: await count(storedRowsSql(table, const {})),
+        };
+        final before = await driver.state(id, input);
+        final sizesBefore = await sizes();
+        final result = await call(input);
+        _accepted(result, 'in its fixture');
+        final sizesAfter = await sizes();
+        final after = await driver.state(id, input);
+        if (before is Map && after is Map) {
+          for (final table in {...before.keys, ...after.keys}) {
+            if (jsonEncode(before[table]) != jsonEncode(after[table]) &&
+                !tables.contains(table)) {
+              _fail('changed $table, which its fixture does not say');
+            }
+          }
+        }
+        final rows = await world.stored(fixture, input, result.body);
+        for (final MapEntry(key: table, value: expected) in rows.entries) {
+          final added = sizesAfter[table]! - sizesBefore[table]!;
+          if (added != expected.length) {
+            _fail('added $added rows to $table instead of ${expected.length}');
+          }
+          for (final row in expected) {
+            final found = await count(storedRowsSql(table, row));
+            if (found != 1) {
+              _fail('stored $found rows in $table like ${jsonEncode(row)}');
+            }
+          }
+        }
+      });
+
   BehaviourCheck _check(String name, Future<void> Function(Json input) run) =>
       BehaviourCheck('$id: $name', () async {
         final prepared = fixture;
         if (prepared == null) _fail('needs a fixture');
         await run(await prepared.input());
       });
+
+  /// The actor of scenarios. An operation without roles is for callers without credentials.
+  String get _scenarioActor => traits.roles == null
+      ? anonymous ?? (throw StateError('$id needs its roles.'))
+      : _actor;
 
   /// The first actor that may call it.
   String get _actor {
@@ -242,14 +359,8 @@ final class _Checks<A extends Object> {
   /// Calls as [actor]. Signing in may write, so it comes before any state is compared.
   Future<Future<CallResult> Function(Json input)> _caller(String actor) async {
     final credentials = await _credentials(actor);
-    final dispatcher = operation.dispatcher;
-    return (input) => driver.call(
-      credentials,
-      operation.rpc,
-      dispatcher == null
-          ? input
-          : {dispatcher.key: operation.action, dispatcher.input: input},
-    );
+    return (input) =>
+        driver.call(credentials, operation.rpc, operation.body(input));
   }
 
   Future<void> _unchanged(Json input, Future<void> Function() act) async {

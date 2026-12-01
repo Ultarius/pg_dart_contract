@@ -83,8 +83,10 @@ final class DbContract {
 
   Set<String> get declaredResponses => _responses.keys.toSet();
 
-  /// Every declared error of an operation, such as `submit.confirm_import!stale_preview`.
+  /// Every declared error of an operation, such as `submit.confirm_import!stale_preview`,
+  /// and once each that any operation may answer with, such as `*!sign_in_required`.
   Set<String> get declaredErrors => {
+    for (final error in _common) '*!$error',
     for (final entry in _operationErrors.entries)
       for (final error in entry.value) '${entry.key}!$error',
   };
@@ -134,7 +136,8 @@ final class DbContract {
         '$id answered $error with status $status instead of $expected',
       );
     }
-    return declared?.contains(error) == true ? '$id!$error' : null;
+    if (declared?.contains(error) == true) return '$id!$error';
+    return _common.contains(error) ? '*!$error' : null;
   }
 
   void validateRequest(String rpc, Object? body) {

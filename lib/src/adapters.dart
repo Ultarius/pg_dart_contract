@@ -130,6 +130,40 @@ select jsonb_build_object('errors', coalesce(
 from ${_qualified(relation)};
 ''';
 
+/// Reads the fixtures and failures that checks are made of, from two tables or views:
+///
+/// - [fixtures] has the columns `name`, `operation`, `input`, `outputs`, `vary` and `stored`.
+/// - [failures] has the columns `operation`, `error`, `name` for one of several ways, `actor`,
+///   `input` and `after`, a text array.
+///
+/// They hold data only. Everything is set up through the API itself, so a database needs no
+/// functions for tests. Use temporary views, and no database has to keep them either.
+String scenarioSnapshotSql({
+  required String fixtures,
+  required String failures,
+}) =>
+    '''
+select jsonb_build_object('scenarios', jsonb_build_object(
+  'fixtures', (select coalesce(jsonb_object_agg_unique(name, jsonb_strip_nulls(jsonb_build_object(
+    'operation', operation, 'outputs', outputs, 'vary', vary))
+      || jsonb_build_object('input', input)
+      || case when stored is null then '{}' else jsonb_build_object('stored', stored) end), '{}')
+    from ${_qualified(fixtures)}),
+  'failures', (select coalesce(jsonb_object_agg_unique(operation || '!' || error || coalesce('#' || name, ''),
+    jsonb_strip_nulls(jsonb_build_object('input', input, 'after', after, 'actor', actor))), '{}')
+    from ${_qualified(failures)})));
+''';
+
+/// Reads the nodes of nested responses from a table or view with the columns `type`, `name`
+/// of the schema and `schema`.
+String nodeSnapshotSql(String relation, {String section = 'nodes'}) =>
+    '''
+select jsonb_build_object(
+  '${_name(section)}', coalesce(jsonb_object_agg_unique(type, name), '{}'),
+  'schemas', coalesce(jsonb_object_agg(name, schema), '{}'))
+from ${_qualified(relation)};
+''';
+
 String _optional(String key, String column) =>
     " || case when ${_name(column)} is null then '{}'::jsonb else "
     "jsonb_build_object('$key', to_jsonb(${_name(column)})) end";
