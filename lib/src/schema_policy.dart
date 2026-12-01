@@ -37,18 +37,37 @@ void checkSchemas(Json contract, ContractOptions options) {
   }
   if (options.strictNumbers) {
     for (final rpc in callableRpcs(contract, options)) {
-      final name = rpc['name'];
+      final name = rpc['name'] as String;
       for (final parameter in (rpc['parameters'] as List).cast<Json>()) {
         _checkSqlNumber(
           parameter['type'] as String,
           '$name.${parameter['name']}',
         );
       }
+      final declared =
+          rpc['mediaType'] != null ||
+          _declaresResponse(contract, options, name);
       for (final type in _resultTypes(rpc)) {
         _checkSqlNumber(type, '$name response');
+        if (!declared && !_readable.hasMatch(type)) {
+          throw FormatException(
+            '$name response uses SQL $type with strictNumbers, which can hold any number. Declare its response.',
+          );
+        }
       }
     }
   }
+}
+
+/// Whether the JSON of [rpc] is described by a schema, for every action of a dispatcher.
+bool _declaresResponse(Json contract, ContractOptions options, String rpc) {
+  final responses = (contract['responses'] as Json?) ?? const {};
+  if (responses.containsKey(rpc)) return true;
+  final dispatcher = options.dispatcherByRpc[rpc];
+  if (dispatcher == null) return false;
+  final actions = dispatcherActions(contract, dispatcher).keys;
+  return actions.isNotEmpty &&
+      actions.every((action) => responses.containsKey('$rpc.$action'));
 }
 
 JsonSchema wireSchema(Json schema) => JsonSchema.create(
@@ -68,6 +87,14 @@ final _uuid = RegExp(
 final _sqlNumber = RegExp(
   r'^(?:SETOF\s+)?(?:bigint|numeric|decimal|real|double precision)(?:\s*\([^)]*\))?(?:\[\])?$',
   caseSensitive: false,
+);
+
+/// The SQL types whose JSON is known without looking them up. A domain, or a column of a
+/// row, can be a number. JSON itself is described by schemas.
+final _readable = RegExp(
+  r'^(?:SETOF\s+)?(?:TABLE\(.*|record|void|json|jsonb|text|character(?: varying)?|uuid|boolean|bytea|integer|smallint|date|time(?:stamp)? with(?:out)? time zone|interval|money)(?:\[\])*$',
+  caseSensitive: false,
+  dotAll: true,
 );
 const _safeInteger = 9007199254740991;
 
@@ -123,8 +150,14 @@ void _check(
   int? inheritedDraft,
   bool strictNumbers, {
   required bool typed,
+
+  /// Whether this says by itself what a value is, rather than limiting another schema.
+  bool value = true,
 }) {
-  if (schema is bool && (inheritedDraft ?? 7) >= 6) return;
+  if (schema is bool && (inheritedDraft ?? 7) >= 6) {
+    if (schema && strictNumbers && value) throw _untyped(path);
+    return;
+  }
   if (schema is! Json) throw FormatException('$path must be a JSON Schema');
   final draft = _draft(schema, inheritedDraft, path);
   for (final key in schema.keys) {
@@ -160,12 +193,10 @@ void _check(
       );
     }
   }
-  if (strictNumbers) _checkNumber(schema, path, draft);
-  for (final entry in schema.entries) {
-    final key = entry.key;
-    final value = entry.value;
-    if (schemaMaps.contains(key) && value is Json) {
-      for (final child in value.entries) {
+  if (strictNumbers) _checkNumber(schema, path, draft, value: value);
+  for (final MapEntry(:key, value: child) in schema.entries) {
+    if (schemaMaps.contains(key) && child is Json) {
+      for (final child in child.entries) {
         if (key == 'dependencies' && child.value is List) continue;
         _check(
           child.value,
@@ -173,33 +204,51 @@ void _check(
           draft,
           strictNumbers,
           typed: typed,
+          value: value && _valueMaps.contains(key),
         );
       }
-    } else if (schemaLists.contains(key) || key == 'items' && value is List) {
-      if (value is! List) {
+    } else if (schemaLists.contains(key) || key == 'items' && child is List) {
+      if (child is! List) {
         throw FormatException('$path/$key must be a schema list');
       }
-      for (var index = 0; index < value.length; index++) {
+      for (var index = 0; index < child.length; index++) {
         _check(
-          value[index],
+          child[index],
           '$path/$key/$index',
           draft,
           strictNumbers,
           typed: typed,
+          value:
+              value &&
+              switch (key) {
+                'items' || 'prefixItems' => true,
+                'allOf' => false,
+                _ => !schema.containsKey('type'),
+              },
         );
       }
     } else if (schemaChildren.contains(key)) {
-      if (draft == 4 &&
-          value is bool &&
+      if (child is bool &&
           const {'additionalItems', 'additionalProperties'}.contains(key)) {
         continue;
       }
-      _check(value, '$path/$key', draft, strictNumbers, typed: typed);
+      _check(
+        child,
+        '$path/$key',
+        draft,
+        strictNumbers,
+        typed: typed,
+        value: value && _valueChildren.contains(key),
+      );
     }
   }
 }
 
-void _checkNumber(Json schema, String path, int draft) {
+FormatException _untyped(String path) =>
+    FormatException('$path must declare its type with strictNumbers');
+
+void _checkNumber(Json schema, String path, int draft, {required bool value}) {
+  if (value && !_says.any(schema.containsKey)) throw _untyped(path);
   final type = schema['type'];
   final types = type is List ? type : [type];
   final values = schema['enum'];
@@ -325,6 +374,14 @@ const schemaMaps = {
   'dependencies',
   'dependentSchemas',
 };
+
+/// The keywords that say what a value is.
+const _says = {
+  r'$ref', r'$recursiveRef', 'type', 'enum', 'const', //
+  'anyOf', 'oneOf', 'allOf',
+};
+const _valueMaps = {...schemaDefinitions, 'properties', 'patternProperties'};
+const _valueChildren = {'items', 'additionalItems', 'additionalProperties'};
 const schemaLists = {'allOf', 'oneOf', 'anyOf', 'prefixItems'};
 const schemaChildren = {
   'items',

@@ -686,6 +686,10 @@ void _writeEnum(StringBuffer out, ValueType type) {
   out.writeln(
     '  ${[...values.values, if (type.unknownEnumValue) 'unknown'].join(', ')};',
   );
+  if (type.unknownEnumValue) {
+    out.writeln('\n  /// Every value except [unknown].');
+    out.writeln('  static const knownValues = [${values.values.join(', ')}];');
+  }
   out.writeln('\n  static $name fromWire(String value) => switch (value) {');
   for (final entry in values.entries) {
     out.writeln('    ${dartLiteral(entry.key)} => ${entry.value},');

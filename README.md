@@ -57,7 +57,7 @@ Use `ContractTransport` on a dedicated RPC client, and pass the path it is mount
 - **Optional** arguments are left out unless they are given, so PostgreSQL applies its default. `const RpcArgument<int>(null)` sends SQL `NULL` and `const RpcArgument(4)` sends a value.
 - **`VARIADIC`** arguments are refused, because named calls cannot pass them reliably.
 
-Set `strictNumbers: true` to reject raw SQL `bigint` and decimal or floating-point RPC types at the contract boundary, also as the columns of `RETURNS TABLE` and as `OUT` arguments. Declared JSON decimal fields must use strings. JSON integer fields need explicit bounds within JavaScript's safe integer range, or safe integer `const` or `enum` values. Declare exact money and large IDs as strings in both the SQL-facing API and JSON schema. The policy checks declared types and fields. Untyped JSON needs its own schema to get the same checks.
+Set `strictNumbers: true` to reject raw SQL `bigint` and decimal or floating-point RPC types at the contract boundary, also as the columns of `RETURNS TABLE` and as `OUT` arguments. Declared JSON decimal fields must use strings. JSON integer fields need explicit bounds within JavaScript's safe integer range, or safe integer `const` or `enum` values. Declare exact money and large IDs as strings in both the SQL-facing API and JSON schema. Every declared field needs a type, and a result that is a domain or a row needs a declared response. Fields that an open object does not declare are not checked.
 
 ## Responses
 
@@ -78,12 +78,12 @@ Set `typedCalls` to give every `RpcCall` the type of its declared response, and 
 
 Set `unknownVariants` in a client that must outlive its server. Every sealed class then gets an `Unknown` variant that keeps the JSON of a new or undecodable value, with the error, and the values around it still decode. Validation stays strict.
 
-Set `unknownResponseEnums: true` to decode a new response enum label as `unknown`. `toJson()` of the response keeps the label it received, but the member itself has no wire value. If the app must show or forward an unknown label, use a string field. Request enums and runtime contract validation remain strict.
+Set `unknownResponseEnums: true` to decode a new response enum label as `unknown`. `toJson()` of the response keeps the label it received, but the member itself has no wire value. `knownValues` lists the members without it. If the app must show or forward an unknown label, use a string field. Request enums and runtime contract validation remain strict.
 
 ## Validation
 
 - **Violations** are `FormatException`s from the transport. A client that treats every transport error as being offline would hide them, so end each test with `verify`.
-- **Failures:** set `errors` to identify application failures by a stable code in one response field. An operation that declares its errors must use those codes and statuses. Declare native errors separately with `ErrorOptions.infrastructure` or JSON such as `"infrastructure": {"42501": [401, 403]}`. These match the top-level `code` and HTTP status and leave application coverage unchanged. With `field: 'code'`, one code cannot be both.
+- **Failures:** set `errors` to identify application failures by a stable code in one response field. An operation that declares its errors must use those codes and statuses. Declare native errors separately with `ErrorOptions.infrastructure` or JSON such as `"infrastructure": {"42501": [401, 403]}`. These match the top-level `code` and HTTP status and leave application coverage unchanged. Set `requireDeclared` to refuse every other failure of an operation that declares no errors. With `field: 'code'`, one code cannot be both.
 - **Dispatchers:** set `dispatcher` when one RPC runs named actions, or `dispatchers` for several. `actionSnapshotSql` reads their input schemas from a table or through a function, and any other source can supply the section. A response is declared as `rpc.action`. `inputClass` generates a typed input for every action. The caller role must be able to execute the RPC.
 - **Nested nodes:** when a response schema does not describe its nodes, `nestedNodes` checks them. `recurse` takes paths such as `children`, `columns[].children` or `search`, `rejectUnknown` refuses undeclared types, and `requestPathField` names the request in errors. `nodeClass` generates a sealed class of the declared nodes.
 - **GET** is accepted for functions marked stable or immutable, with scalar arguments. Repeated query keys fail. Use JSON POST for arrays, object arguments, and explicit SQL `NULL`.

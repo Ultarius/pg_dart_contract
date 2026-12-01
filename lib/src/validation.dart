@@ -119,7 +119,9 @@ final class DbContract {
       }
       return null;
     }
-    final declared = _operationErrors[id];
+    final declared =
+        _operationErrors[id] ??
+        (options.errors!.requireDeclared ? const <String>{} : null);
     if (declared != null &&
         !declared.contains(error) &&
         !_common.contains(error)) {

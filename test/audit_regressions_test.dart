@@ -418,6 +418,143 @@ void main() {
     }
   });
 
+  test('strict numbers need a type for every declared value', () {
+    void accept(Map<String, dynamic> schema) =>
+        _validator(contract(schema), _strict);
+    Map<String, dynamic> field(Object? schema) => {
+      'type': 'object',
+      'properties': {'value': schema},
+    };
+    for (final (schema, path) in <(Object?, String)>[
+      (<String, dynamic>{}, 'value'),
+      (true, 'value'),
+      ({'minimum': 0}, 'value'),
+      ({'description': 'A price'}, 'value'),
+      ({'type': 'array', 'items': <String, dynamic>{}}, 'value/items'),
+      (
+        {
+          'anyOf': [
+            <String, dynamic>{},
+            {'type': 'null'},
+          ],
+        },
+        'value/anyOf/0',
+      ),
+      (
+        {
+          'type': 'object',
+          'additionalProperties': {'minimum': 0},
+        },
+        'value/additionalProperties',
+      ),
+    ]) {
+      expect(
+        () => accept(field(schema)),
+        throwsA(
+          isA<FormatException>().having(
+            (error) => error.message,
+            'message',
+            'schema StatusResult/properties/$path must declare its type with strictNumbers',
+          ),
+        ),
+        reason: '$schema',
+      );
+      _validator(contract(field(schema)));
+    }
+    for (final schema in <Object?>[
+      false,
+      {'const': 'x'},
+      // Every value is listed, so each is known to be safe.
+      {
+        'enum': [1, 2],
+      },
+      {'type': 'object', 'additionalProperties': true},
+      {
+        'anyOf': [
+          {'type': 'string'},
+          {'type': 'null'},
+        ],
+      },
+      // These limit a value that is declared beside them.
+      {
+        'type': 'object',
+        'anyOf': [
+          {
+            'required': ['a'],
+          },
+          {
+            'required': ['b'],
+          },
+        ],
+        'propertyNames': {'maxLength': 3},
+      },
+    ]) {
+      accept(field(schema));
+    }
+  });
+
+  test('strict numbers need a declared response for a domain or a row', () {
+    Map<String, dynamic> returning(String type, {bool declared = false}) {
+      final snapshot = contract({'type': 'string'});
+      ((snapshot['rpcs'] as Map).values.single as Map)['returns'] = type;
+      if (!declared) snapshot.remove('responses');
+      return snapshot;
+    }
+
+    for (final type in [
+      'example.amount',
+      'SETOF example.orders',
+      'example.amount[]',
+      'TABLE(name text, total example.amount)',
+    ]) {
+      expect(
+        () => _validator(returning(type), _strict),
+        throwsFormatException,
+        reason: type,
+      );
+      _validator(returning(type, declared: true), _strict);
+      _validator(returning(type));
+    }
+    // PostgreSQL writes money as a JSON string.
+    for (final type in [
+      'jsonb',
+      'money',
+      'uuid[]',
+      'SETOF text',
+      'character varying',
+      'timestamp with time zone',
+      'void',
+      'TABLE(id integer, name text)',
+    ]) {
+      _validator(returning(type), _strict);
+    }
+    final bytes = returning('example."*/*"');
+    ((bytes['rpcs'] as Map).values.single as Map)['mediaType'] = '*/*';
+    _validator(bytes, _strict);
+  });
+
+  test('known values leave out the member for an unknown label', () async {
+    final snapshot = contract({
+      'type': 'string',
+      'enum': ['open', 'known_values', 'unknown'],
+    });
+    final output = await runGenerated(snapshot, '''
+void main() {
+  print([for (final value in StatusResult.knownValues) value.wireValue]);
+  print(StatusResult.values.length);
+}
+''', _nullableEnum);
+    expect(output.trim().split(RegExp(r'\r?\n')), [
+      '[open, known_values, unknown]',
+      '4',
+    ]);
+    await analyzeDart(generateDartContract(snapshot, _nullableEnum));
+    expect(
+      generateDartContract(snapshot, options),
+      isNot(contains('static const knownValues')),
+    );
+  });
+
   test('a response writes back an enum label it does not know', () async {
     for (final open in [true, false]) {
       final label = {

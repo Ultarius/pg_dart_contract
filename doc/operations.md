@@ -29,7 +29,7 @@ With `errors: {"enumName": "ShopError"}`, a failure carries a stable code beside
 raise exception using errcode = 'PT409', message = 'This room was just taken.', hint = 'room_taken';
 ```
 
-Declare each code with its HTTP status in `errors`, and the codes of an operation in `operationErrors`. `*` lists the codes any operation may answer with. `ContractTransport` refuses other failures of an operation that declares its errors. `DbContract.unexercised` lists what no test has reached.
+Declare each code with its HTTP status in `errors`, and the codes of an operation in `operationErrors`. `*` lists the codes any operation may answer with. `ContractTransport` refuses other failures of an operation that declares its errors, and with `requireDeclared` of any operation. `DbContract.unexercised` lists what no test has reached.
 
 Declare native errors by top-level PostgREST `code` and permitted statuses, independent of the configured application field. For example, `ErrorOptions(enumName: 'ShopError', infrastructure: {'42501': {401, 403}})` lets a role check observe a native permission denial through `ContractTransport`. These errors do not count as exercised application errors. A known application code still gets its own operation and status checks.
 

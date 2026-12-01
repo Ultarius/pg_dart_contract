@@ -160,8 +160,11 @@ final class _Surface {
   };
 
   /// The errors [operation] declares, or null when it may answer with any.
-  List<String>? declaredErrors(Operation operation) =>
-      options.errors == null ? null : operation.errors;
+  List<String>? declaredErrors(Operation operation) {
+    final errors = options.errors;
+    if (errors == null) return null;
+    return operation.errors ?? (errors.requireDeclared ? const [] : null);
+  }
 
   Set<String> operationErrors(Operation operation) => options.errors == null
       ? const {}

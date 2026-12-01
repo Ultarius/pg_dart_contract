@@ -335,7 +335,7 @@ final class ResponseModel {
       'values',
       'fromWire',
       'wireValue',
-      if (unknown) 'unknown',
+      if (unknown) ...['unknown', 'knownValues'],
     };
     final result = ValueType(
       ValueKind.enumeration,

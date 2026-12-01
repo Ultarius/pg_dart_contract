@@ -72,6 +72,7 @@ final class ContractOptions {
               in ((config['infrastructure'] as Json?) ?? const {}).entries)
             entry.key: (entry.value as List).cast<int>().toSet(),
         },
+        requireDeclared: config['requireDeclared'] == true,
       ),
       _ => null,
     },
@@ -136,6 +137,7 @@ final class ErrorOptions {
     required this.enumName,
     this.field = 'hint',
     this.infrastructure = const {},
+    this.requireDeclared = false,
   });
 
   final String enumName;
@@ -143,6 +145,10 @@ final class ErrorOptions {
 
   /// Native `code` values and HTTP statuses accepted independently of [field].
   final Map<String, Set<int>> infrastructure;
+
+  /// Lets an operation without declared errors answer with the common ones only, rather
+  /// than with any error.
+  final bool requireDeclared;
 }
 
 final class DispatcherOptions {

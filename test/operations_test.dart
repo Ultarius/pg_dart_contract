@@ -582,6 +582,51 @@ void main() {
       'hint': hint,
     };
 
+    test(
+      'may only be a common one when every operation must declare its own',
+      () {
+        DbContract strict({Map<String, dynamic>? infrastructure}) =>
+            DbContract.fromJson(
+              encodeSnapshot(_desk()),
+              ContractOptions.fromJson({
+                ..._read('options.json'),
+                'errors': {
+                  'enumName': 'DeskError',
+                  'requireDeclared': true,
+                  'infrastructure': ?infrastructure,
+                },
+              }),
+            );
+        String? answer(
+          DbContract contract,
+          int status,
+          Map<String, dynamic> body,
+        ) => contract.validateError(
+          'opening_day',
+          <String, dynamic>{},
+          status,
+          body,
+        );
+        answer(strict(), 401, error('sign_in'));
+        for (final body in [
+          error('room_taken'),
+          {'code': 'PT409', 'message': 'No code', 'hint': null},
+          {'code': '42501', 'message': 'Denied', 'hint': null},
+        ]) {
+          expect(() => answer(strict(), 409, body), throwsFormatException);
+        }
+        answer(
+          strict(
+            infrastructure: {
+              '42501': [403],
+            },
+          ),
+          403,
+          {'code': '42501', 'message': 'Denied', 'hint': null},
+        );
+      },
+    );
+
     test('may answer with a declared or a common error', () async {
       final declared = await refuse(409, error('room_taken'));
       declared.verify();
