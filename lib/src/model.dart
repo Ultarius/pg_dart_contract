@@ -22,6 +22,7 @@ final class ValueType {
     this.name, {
     this.items,
     this.enumValues,
+    this.unknownEnumValue = false,
     this.nullable = false,
   });
 
@@ -29,7 +30,11 @@ final class ValueType {
   final String name;
   final ValueType? items;
   final Map<String, String>? enumValues;
+  final bool unknownEnumValue;
   final bool nullable;
+
+  /// Whether a value can hold an enum label that only the JSON it came from knows.
+  bool get keepsJson => unknownEnumValue || items?.keepsJson == true;
 
   bool get decodesInteger =>
       kind == ValueKind.integer || items?.decodesInteger == true;
@@ -41,6 +46,7 @@ final class ValueType {
     name,
     items: items,
     enumValues: enumValues,
+    unknownEnumValue: unknownEnumValue,
     nullable: true,
   );
 }
@@ -112,9 +118,13 @@ final class FieldDef {
 }
 
 final class ResponseModel {
-  ResponseModel({this.unknownVariants = false});
+  ResponseModel({
+    this.unknownVariants = false,
+    this.unknownResponseEnums = false,
+  });
 
   final bool unknownVariants;
+  final bool unknownResponseEnums;
   final declarations = <Object>[];
   final roots = <String, ValueType>{};
 
@@ -274,7 +284,12 @@ final class ResponseModel {
       }
       final sharedName = _inputEnumNames[schema];
       final result = sharedName == null
-          ? _enumeration(name, strings, path)
+          ? _enumeration(
+              name,
+              strings,
+              path,
+              unknown: unknownResponseEnums && _input == null,
+            )
           : _sharedEnums[sharedName] ??= _enumeration(
               sharedName,
               strings,
@@ -306,7 +321,12 @@ final class ResponseModel {
     return nullable ? result.asNullable() : result;
   }
 
-  ValueType _enumeration(String name, List<String> values, String path) {
+  ValueType _enumeration(
+    String name,
+    List<String> values,
+    String path, {
+    bool unknown = false,
+  }) {
     reserve(name, path);
     final used = <String>{
       ..._objectMembers,
@@ -315,10 +335,12 @@ final class ResponseModel {
       'values',
       'fromWire',
       'wireValue',
+      if (unknown) 'unknown',
     };
     final result = ValueType(
       ValueKind.enumeration,
       name,
+      unknownEnumValue: unknown,
       enumValues: {
         for (final value in values) value: uniqueName(dartName(value), used),
       },

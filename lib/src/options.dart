@@ -15,6 +15,8 @@ final class ContractOptions {
     this.objectForUndeclaredResponse = false,
     this.validateOnly = const {},
     this.unknownVariants = false,
+    this.unknownResponseEnums = false,
+    this.strictNumbers = false,
     this.typedCalls = false,
     this.errors,
     this.actorEnum,
@@ -58,11 +60,18 @@ final class ContractOptions {
     objectForUndeclaredResponse: json['objectForUndeclaredResponse'] == true,
     validateOnly: {...?(json['validateOnly'] as List?)?.cast<String>()},
     unknownVariants: json['unknownVariants'] == true,
+    unknownResponseEnums: json['unknownResponseEnums'] == true,
+    strictNumbers: json['strictNumbers'] == true,
     typedCalls: json['typedCalls'] == true,
     errors: switch (json['errors']) {
       final Json config => ErrorOptions(
         enumName: config['enumName'] as String,
         field: config['field'] as String? ?? 'hint',
+        infrastructure: {
+          for (final entry
+              in ((config['infrastructure'] as Json?) ?? const {}).entries)
+            entry.key: (entry.value as List).cast<int>().toSet(),
+        },
       ),
       _ => null,
     },
@@ -102,6 +111,13 @@ final class ContractOptions {
   /// newer server does not break an older client. Validation stays strict.
   final bool unknownVariants;
 
+  /// Decodes unfamiliar response enum labels as an `unknown` member. The response they
+  /// are part of writes them back as they were received.
+  final bool unknownResponseEnums;
+
+  /// Requires exact numeric data to use strings or bounded safe integers on the wire.
+  final bool strictNumbers;
+
   /// Gives every call the type of its declared response, and a decoder for it.
   final bool typedCalls;
 
@@ -116,10 +132,17 @@ final class ContractOptions {
 /// people and may change, so one field carries a stable identifier instead, such as
 /// `raise exception using errcode = 'PT409', message = '…', hint = 'stale_preview'`.
 final class ErrorOptions {
-  const ErrorOptions({required this.enumName, this.field = 'hint'});
+  const ErrorOptions({
+    required this.enumName,
+    this.field = 'hint',
+    this.infrastructure = const {},
+  });
 
   final String enumName;
   final String field;
+
+  /// Native `code` values and HTTP statuses accepted independently of [field].
+  final Map<String, Set<int>> infrastructure;
 }
 
 final class DispatcherOptions {

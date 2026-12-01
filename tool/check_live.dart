@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:http/http.dart' as http;
 import 'package:pg_dart_contract/pg_dart_contract.dart';
 
 const _options = ContractOptions(
@@ -71,9 +72,11 @@ Future<void> _check(_Stack stack, Directory temp) async {
     throw StateError('The generated API exposed an ungranted RPC.');
   }
 
-  await _checkAdapters(stack);
+  final deskContract = await _checkAdapters(stack);
+  await stack.sql('notes', await _fixture('setup.sql', 'booking'));
   await stack.compose(['up', '-d', '--wait', 'api']);
   final address = await stack.compose(['port', 'api', '3000']);
+  await _checkDispatcherHttp(address, deskContract);
   final probe = File('${temp.path}/probe.dart');
   await probe.writeAsString(
     "import 'dart:io';\nimport 'dart:convert';\n$generated\n${await _fixture('live_probe.txt')}\n",
@@ -131,20 +134,22 @@ Future<void> _check(_Stack stack, Directory temp) async {
   stdout.writeln(
     'Generated and validated ${calls.length} calls across ${exercised.length} live RPCs.',
   );
+  await stack.checkBooking(address);
 }
 
 /// A database that publishes its actions in a table and through a function.
-Future<void> _checkAdapters(_Stack stack) async {
-  await stack.sql('postgres', 'create database desk');
-  await stack.sql('desk', await _fixture('setup.sql', 'desk'));
+Future<DbContract> _checkAdapters(_Stack stack) async {
+  const database = 'notes';
+  await stack.sql(database, await _fixture('setup.sql', 'desk'));
+  await stack.sql(database, 'grant desk_visitor to notes_guest');
   final options = ContractOptions.fromJson(
     _json(await _fixture('options.json', 'desk')),
   );
   final snapshot = mergeSnapshot([
-    _json(await stack.sql('desk', catalogSnapshotSql(options))),
+    _json(await stack.sql(database, catalogSnapshotSql(options))),
     _json(
       await stack.sql(
-        'desk',
+        database,
         actionSnapshotSql(
           const ActionSource.table(
             'desk_private.writes',
@@ -154,10 +159,10 @@ Future<void> _checkAdapters(_Stack stack) async {
         ),
       ),
     ),
-    _json(await stack.sql('desk', errorSnapshotSql('desk_private.errors'))),
+    _json(await stack.sql(database, errorSnapshotSql('desk_private.errors'))),
     _json(
       await stack.sql(
-        'desk',
+        database,
         actionSnapshotSql(
           const ActionSource.function(
             'desk_private.question_schema',
@@ -205,7 +210,7 @@ Future<void> _checkAdapters(_Stack stack) async {
       '["close_desk", "free_rooms"]',
     ),
   ]) {
-    final read = (await stack.sql('desk', roleSnapshotSql(source))).trim();
+    final read = (await stack.sql(database, roleSnapshotSql(source))).trim();
     final matches = roles == 'unsupported'
         ? read.startsWith('{"databaseRoles": {"unsupported": ["CHECK (')
         : read == '{"databaseRoles": $roles}';
@@ -215,36 +220,117 @@ Future<void> _checkAdapters(_Stack stack) async {
   }
   final state = stateSnapshotSql(
     ['desk_private'],
-    except: ['desk_private.errors'],
+    except: ['desk_private.errors', 'desk_private.audit_log'],
   );
-  final before = await stack.sql('desk', state);
+  final before = await stack.sql(database, state);
   if (!before.contains('desk_private.writes') ||
       before.contains('desk_private.errors') ||
-      before != await stack.sql('desk', state)) {
+      before.contains('desk_private.audit_leaf') ||
+      before != await stack.sql(database, state)) {
     throw StateError('The state of the desk is not stable: $before');
   }
-  await stack.sql('desk', "insert into desk_private.questions values ('new')");
-  if (before == await stack.sql('desk', state)) {
+  await stack.sql(database, 'insert into desk_private.audit_log values (3)');
+  if (before != await stack.sql(database, state) ||
+      !(await stack.sql(
+        database,
+        stateSnapshotSql(['desk_private']),
+      )).contains('desk_private.audit_leaf')) {
+    throw StateError('The audit partition did not inherit its exclusion.');
+  }
+  await stack.sql(
+    database,
+    "insert into desk_private.questions values ('new')",
+  );
+  if (before == await stack.sql(database, state)) {
     throw StateError('A written row did not change the state.');
   }
   await stack.sql(
-    'desk',
+    database,
     "delete from desk_private.questions where name = 'new'",
   );
-  if (before != await stack.sql('desk', state)) {
+  if (before != await stack.sql(database, state)) {
     throw StateError('The same rows have another state.');
   }
   var refused = false;
   try {
     await stack.sql(
-      'desk',
+      database,
       "insert into desk_private.writes select action || '', schema from desk_private.writes limit 1;\n"
-          '${actionSnapshotSql(const ActionSource.table('desk_private.writes'))}',
+      '${actionSnapshotSql(const ActionSource.table('desk_private.writes'))}',
     );
   } on StateError {
     refused = true;
   }
   if (!refused) throw StateError('An action published twice was accepted.');
+  return DbContract.fromJson(
+    encodeSnapshot({...snapshot, ...responses}),
+    options,
+  );
+}
+
+Future<void> _checkDispatcherHttp(String address, DbContract contract) async {
+  const valid = {
+    'version': 'v1',
+    'room': '6f1c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f',
+    'guests': 2,
+    'mood': 'calm',
+  };
+  final origin = Uri.parse('http://$address');
+  final rpc = origin.resolve('/rpc/act');
+  final transport = ContractTransport(contract, http.Client(), origin: origin);
+  final client = HttpClient();
+  try {
+    final success = await transport.post(
+      rpc,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Profile': 'desk_api',
+      },
+      body: jsonEncode({'p_do': 'book_room', 'p_with': valid}),
+    );
+    final denied = await transport.post(
+      rpc,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Profile': 'desk_api',
+      },
+      body: jsonEncode({'p_do': 'close_desk', 'p_with': <String, Object>{}}),
+    );
+    transport.verify();
+    if (success.statusCode != 200 ||
+        denied.statusCode != 401 ||
+        _json(denied.body)['code'] != '42501' ||
+        transport.exercised.length != 1 ||
+        !transport.exercised.contains('act.book_room')) {
+      throw StateError(
+        'The live dispatcher did not preserve the permission denial or its coverage.',
+      );
+    }
+    for (final (payload, expectedStatus) in [
+      (valid, 200),
+      ({...valid, 'room': 'invalid'}, 400),
+      ({...valid, 'guests': 0}, 400),
+      ({...valid}..remove('mood'), 400),
+    ]) {
+      // Send directly so the database, rather than a Dart preflight, sees each input.
+      final request = await client.postUrl(rpc);
+      request.headers.contentType = ContentType.json;
+      request.headers.set('Content-Profile', 'desk_api');
+      request.write(jsonEncode({'p_do': 'book_room', 'p_with': payload}));
+      final response = await request.close();
+      final body = _json(await utf8.decoder.bind(response).join());
+      if (response.statusCode != expectedStatus ||
+          (expectedStatus == 400 && body['code'] != 'PT400') ||
+          (expectedStatus == 200 && body['guests'] != 2)) {
+        throw StateError(
+          'Live dispatcher returned ${response.statusCode}: $body',
+        );
+      }
+    }
+  } finally {
+    transport.close();
+    client.close(force: true);
+  }
 }
 
 /// What only a real catalog can show about the arguments of a function.
@@ -292,10 +378,13 @@ final class _Stack {
 
   final String engine;
   final apiPassword = _password();
+  final _dbPassword = _password();
+  final _jwtSecret = _password();
   late final _project = 'contract-live-${_password().substring(0, 16)}';
   late final _environment = {
-    'CONTRACT_DB_PASSWORD': _password(),
+    'CONTRACT_DB_PASSWORD': _dbPassword,
     'CONTRACT_API_PASSWORD': apiPassword,
+    'CONTRACT_JWT_SECRET': _jwtSecret,
   };
 
   static String _password() {
@@ -340,6 +429,27 @@ final class _Stack {
     '-c',
     statements,
   ]);
+
+  Future<void> checkBooking(String address) async {
+    final postgres = await compose(['port', 'db', '5432']);
+    final result = await Process.run(
+      Platform.resolvedExecutable,
+      ['test', '--reporter', 'expanded', 'tool/live_booking_test.dart'],
+      workingDirectory: _root.path,
+      environment: {
+        'CONTRACT_TEST_POSTGREST': 'http://$address',
+        'CONTRACT_TEST_POSTGRES': postgres,
+        'CONTRACT_TEST_DB_PASSWORD': _dbPassword,
+        'CONTRACT_TEST_JWT_SECRET': _jwtSecret,
+      },
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    );
+    if (result.exitCode != 0) {
+      throw StateError('${result.stdout}${result.stderr}');
+    }
+    stdout.write(result.stdout);
+  }
 
   Future<void> remove() async {
     try {

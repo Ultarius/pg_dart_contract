@@ -4,6 +4,7 @@ import 'package:json_schema/json_schema.dart';
 
 import 'operations.dart';
 import 'options.dart';
+import 'schema_policy.dart';
 import 'sql_types.dart';
 
 /// Matches requests and responses against the same snapshot in offline and live tests.
@@ -13,6 +14,7 @@ final class DbContract {
     if (snapshot['version'] != 1) {
       throw const FormatException('Unknown contract version');
     }
+    checkSchemas(snapshot, options);
 
     for (final rpc in (snapshot['rpcs'] as Json).values.cast<Json>()) {
       if (rpc['effectiveExecute'][options.callerRole] != true) continue;
@@ -46,7 +48,7 @@ final class DbContract {
           for (final entry
               in ((snapshot[dispatcher.section] as Json?) ?? const {}).entries)
             if (entry.value['schema'] case final Json schema)
-              entry.key: JsonSchema.create(schema),
+              entry.key: wireSchema(schema),
         },
     };
     if (options.errors != null) {
@@ -107,6 +109,16 @@ final class DbContract {
         ? rpc
         : '$rpc.${request[dispatcher.key]}';
     final error = body[field];
+    // A known application code retains its operation and status checks.
+    final infrastructure = options.errors!.infrastructure[body['code']];
+    if (!_errors.containsKey(error) && infrastructure != null) {
+      if (!infrastructure.contains(status)) {
+        throw FormatException(
+          '$id answered ${body['code']} with unexpected HTTP status $status',
+        );
+      }
+      return null;
+    }
     final declared = _operationErrors[id];
     if (declared != null &&
         !declared.contains(error) &&
@@ -139,6 +151,46 @@ final class DbContract {
   /// Whether a successful response is JSON, rather than bytes of a media type.
   bool returnsJson(String rpc) => !_mediaTypes.containsKey(rpc);
 
+  void validateSingularResponse(String rpc, Json request) {
+    final key = _responseKey(rpc, request);
+    final schema = _responses[key];
+    if (!returnsJson(rpc) || (schema != null && !_allowsObject(schema))) {
+      throw FormatException(
+        '$key response does not support a singular Accept header',
+      );
+    }
+  }
+
+  static bool _allowsObject(JsonSchema schema, [Set<JsonSchema>? visited]) {
+    final seen = visited ?? Set<JsonSchema>.identity();
+    if (!seen.add(schema)) return true;
+    try {
+      if (schema.schemaBool == false) return false;
+      if (schema.typeList case final types?
+          when !types.any((type) => '$type' == 'object')) {
+        return false;
+      }
+      if (schema.hasConst && schema.constValue is! Json) return false;
+      // Without an enum this list is empty.
+      if (schema.enumValues case final List values
+          when values.isNotEmpty && !values.any((value) => value is Json)) {
+        return false;
+      }
+      if (schema.ref case final ref?) {
+        if (!_allowsObject(schema.resolvePath(ref), seen)) return false;
+      }
+      if (!schema.allOf.every((part) => _allowsObject(part, seen))) {
+        return false;
+      }
+      return [schema.anyOf, schema.oneOf].every(
+        (parts) =>
+            parts.isEmpty || parts.any((part) => _allowsObject(part, seen)),
+      );
+    } finally {
+      seen.remove(schema);
+    }
+  }
+
   /// The arguments of a GET, which PostgREST allows for functions that only read.
   Json queryArguments(String rpc, Map<String, String> query) {
     final schema = _requests[rpc];
@@ -156,20 +208,36 @@ final class DbContract {
     final types = [...?schema?.typeList?.map((type) => '$type')];
     if (types.contains('integer')) return int.tryParse(value) ?? value;
     if (types.contains('number')) return num.tryParse(value) ?? value;
-    if (types.contains('boolean')) return bool.tryParse(value) ?? value;
+    if (types.contains('boolean')) {
+      return switch (value.trim().toLowerCase()) {
+        '1' ||
+        't' ||
+        'tr' ||
+        'tru' ||
+        'true' ||
+        'y' ||
+        'ye' ||
+        'yes' ||
+        'on' => true,
+        '0' ||
+        'f' ||
+        'fa' ||
+        'fal' ||
+        'fals' ||
+        'false' ||
+        'n' ||
+        'no' ||
+        'of' ||
+        'off' => false,
+        _ => value,
+      };
+    }
     return value;
   }
 
   /// Returns the response declaration exercised by a successful call, when present.
   String? validateResponse(String rpc, Json request, Object? body) {
-    final dispatcher = _dispatchers[rpc];
-    final actionKey = dispatcher != null
-        ? '$rpc.${request[dispatcher.key]}'
-        : rpc;
-    final key =
-        _responses.containsKey(actionKey) || !_responses.containsKey(rpc)
-        ? actionKey
-        : rpc;
+    final key = _responseKey(rpc, request);
     final schema = _responses[key];
     if (schema == null) {
       if (options.objectForUndeclaredResponse && body is! Json) {
@@ -189,6 +257,16 @@ final class DbContract {
       _validateNodes(list, '$source.${nodes.list}', nodes);
     }
     return key;
+  }
+
+  String _responseKey(String rpc, Json request) {
+    final dispatcher = _dispatchers[rpc];
+    final actionKey = dispatcher != null
+        ? '$rpc.${request[dispatcher.key]}'
+        : rpc;
+    return _responses.containsKey(actionKey) || !_responses.containsKey(rpc)
+        ? actionKey
+        : rpc;
   }
 
   void _validateNodes(Object? value, String path, NestedNodesOptions options) {
@@ -237,7 +315,7 @@ final class DbContract {
     Json Function(Json) source,
   ) => ((value as Json?) ?? const <String, dynamic>{}).map(
     (name, definition) =>
-        MapEntry(name, JsonSchema.create(source(definition as Json))),
+        MapEntry(name, wireSchema(source(definition as Json))),
   );
 
   static Map<String, JsonSchema> _references(

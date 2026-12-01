@@ -27,7 +27,10 @@ Map<String, Map<String, String>> contractGaps(
     final rpc = rpcs[operation.rpc]!;
     final input = operation.action == null
         ? _argumentGap(rpc)
-        : inputGap(operation);
+        : inputGap(
+            operation,
+            validateOnly: options.validateOnly.contains(operation.id),
+          );
     final output =
         rpc['mediaType'] != null ||
             responses.containsKey(operation.id) ||
@@ -57,9 +60,10 @@ Map<String, Map<String, String>> contractGaps(
 
 /// Why the input of an action has no Dart class, or only a loose one. Each is read by
 /// itself, because only generating them decides which classes meet in one library.
-String? inputGap(Operation operation) {
+String? inputGap(Operation operation, {bool validateOnly = false}) {
   final schema = operation.inputSchema;
   if (schema == null) return 'No input schema is published.';
+  if (validateOnly) return 'The input is only validated.';
   final name = operation.inputName;
   final model = ResponseModel()..planNames({name: schema}, const []);
   try {

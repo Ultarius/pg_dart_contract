@@ -12,6 +12,7 @@ dependencies:
   json_schema: ^5.2.2
 
 dev_dependencies:
+  crypto: ^3.0.8
   lints: ^6.1.0
   # Generated test readers import it, so their tests compile against the real driver.
   postgres: ^3.6.0

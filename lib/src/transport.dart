@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -7,16 +8,55 @@ import 'validation.dart';
 
 /// Checks RPC requests and successful responses around either HTTP or a stub.
 class ContractTransport extends http.BaseClient {
-  ContractTransport(this._contract, this._inner, {String basePath = ''})
-    : _rpcPath = _rpcPathFor(basePath);
+  ContractTransport(
+    DbContract contract,
+    http.Client inner, {
+    String basePath = '',
+    Uri? origin,
+    bool passThroughUnmatched = false,
+
+    /// Set it for a stub that is not a [MockClient] itself, such as a client around one.
+    bool mock = false,
+  }) : this._(
+         contract,
+         inner,
+         basePath,
+         origin,
+         passThroughUnmatched,
+         mock ||
+             inner is MockClient ||
+             inner is ContractTransport && inner._mock,
+       );
+
+  ContractTransport._(
+    this._contract,
+    this._inner,
+    String basePath,
+    Uri? origin,
+    this._passThroughUnmatched,
+    this._mock,
+  ) : _rpcPath = _rpcPathFor(basePath),
+      _origin = _checkedOrigin(origin) {
+    if (_passThroughUnmatched && _origin == null) {
+      throw ArgumentError('An origin is required for passThroughUnmatched');
+    }
+  }
 
   final DbContract _contract;
   final http.Client _inner;
   final List<String> _rpcPath;
+  final String? _origin;
+  final bool _passThroughUnmatched;
+  final bool _mock;
   final _violations = <FormatException>[];
+  final _exercised = <String>{};
+  late final _coverageView = UnmodifiableSetView(_exercised);
 
-  /// The declared responses and errors this transport has seen.
-  final exercised = <String>{};
+  /// Declared responses and errors reached over the live transport.
+  Set<String> get exercised => _mock ? const {} : _coverageView;
+
+  /// Declared responses and errors supplied by a stub.
+  Set<String> get mockExercised => _mock ? _coverageView : const {};
 
   /// Every violation so far, including those the client caught.
   List<FormatException> get violations => List.unmodifiable(_violations);
@@ -42,19 +82,66 @@ class ContractTransport extends http.BaseClient {
 
   Future<http.StreamedResponse> _send(http.BaseRequest request) async {
     final segments = request.url.pathSegments;
+    final matchesPath =
+        segments.length == _rpcPath.length + 1 &&
+        Iterable<int>.generate(_rpcPath.length)
+            .every((index) => segments[index] == _rpcPath[index]) &&
+        segments.last.isNotEmpty;
+    final matchesOrigin =
+        _origin == null ||
+        (_isHttp(request.url) && request.url.origin == _origin);
+    if (!matchesPath || !matchesOrigin) {
+      if (_passThroughUnmatched) return _inner.send(request);
+      if (!matchesOrigin) {
+        throw const FormatException(
+          'PostgREST RPC origin does not match the contract transport',
+        );
+      }
+      throw const FormatException(
+        'Expected a GET or JSON POST to a PostgREST RPC',
+      );
+    }
     if (request is! http.Request ||
-        !const {'GET', 'POST'}.contains(request.method) ||
-        segments.length != _rpcPath.length + 1 ||
-        !Iterable<int>.generate(_rpcPath.length)
-            .every((index) => segments[index] == _rpcPath[index]) ||
-        segments.last.isEmpty) {
+        !const {'GET', 'POST'}.contains(request.method)) {
       throw FormatException('Expected a GET or JSON POST to a PostgREST RPC');
     }
     final rpc = segments.last;
+    final profileHeader = request.method == 'GET'
+        ? 'Accept-Profile'
+        : 'Content-Profile';
+    final profile = request.headers[profileHeader];
+    if (profile != null && profile.trim() != _contract.options.schema) {
+      throw FormatException(
+        '$rpc $profileHeader must select ${_contract.options.schema}',
+      );
+    }
     final body = request.method == 'GET'
-        ? _contract.queryArguments(rpc, request.url.queryParameters)
+        ? _contract.queryArguments(rpc, {
+            for (final entry in request.url.queryParametersAll.entries)
+              entry.key: entry.value.length == 1
+                  ? entry.value.single
+                  : (throw FormatException(
+                      '$rpc repeats GET argument ${entry.key}',
+                    )),
+          })
         : jsonDecode(utf8.decode(request.bodyBytes));
     _contract.validateRequest(rpc, body);
+    final representation = _preferredMediaType(request.headers['Accept']);
+    if (const {
+      'application/vnd.pgrst.object',
+      'application/vnd.pgrst.object+json',
+    }.contains(representation)) {
+      _contract.validateSingularResponse(rpc, body as Map<String, dynamic>);
+    } else if (_contract.returnsJson(rpc) &&
+        representation != null &&
+        (representation == 'text/csv' ||
+            representation.startsWith('application/vnd.pgrst.plan'))) {
+      throw FormatException(
+        '$rpc expects a JSON response and cannot validate $representation',
+      );
+    }
+    // Redirects would bypass the checks for the original origin and RPC path.
+    if (_origin != null) request.followRedirects = false;
     final response = await _inner.send(request);
     if (response.statusCode >= 400 && response.statusCode < 600) {
       final bytes = await response.stream.toBytes();
@@ -64,7 +151,7 @@ class ContractTransport extends http.BaseClient {
         response.statusCode,
         _jsonOrNull(bytes),
       );
-      if (error != null) exercised.add(error);
+      if (error != null) _exercised.add(error);
       return _copy(response, request, bytes);
     }
     if (response.statusCode < 200 ||
@@ -79,7 +166,7 @@ class ContractTransport extends http.BaseClient {
       body as Map<String, dynamic>,
       bytes.isEmpty ? null : jsonDecode(utf8.decode(bytes)),
     );
-    if (declaration != null) exercised.add(declaration);
+    if (declaration != null) _exercised.add(declaration);
     return _copy(response, request, bytes);
   }
 
@@ -110,6 +197,48 @@ class ContractTransport extends http.BaseClient {
   @override
   void close() => _inner.close();
 
+  static String? _preferredMediaType(String? accept) {
+    String? preferred;
+    var bestQuality = 0.0;
+    for (final range in (accept ?? '').toLowerCase().split(',')) {
+      final [mediaType, ...parameters] = range
+          .split(';')
+          .map((part) => part.trim())
+          .toList();
+      if (mediaType.isEmpty) continue;
+      final weight = parameters
+          .where((parameter) => parameter.startsWith('q='))
+          .firstOrNull;
+      final quality = weight == null
+          ? 1.0
+          : double.tryParse(weight.substring(2)) ?? 0;
+      if (quality > bestQuality) {
+        preferred = mediaType;
+        bestQuality = quality;
+      }
+    }
+    return preferred;
+  }
+
+  static bool _isHttp(Uri uri) =>
+      const {'http', 'https'}.contains(uri.scheme) && uri.host.isNotEmpty;
+
+  static String? _checkedOrigin(Uri? uri) {
+    if (uri == null) return null;
+    if (!_isHttp(uri) ||
+        uri.userInfo.isNotEmpty ||
+        (uri.path.isNotEmpty && uri.path != '/') ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      throw ArgumentError.value(
+        uri,
+        'origin',
+        'Expected an HTTP(S) origin without a path',
+      );
+    }
+    return uri.origin;
+  }
+
   static List<String> _rpcPathFor(String basePath) {
     final uri = Uri.parse(basePath);
     if (uri.hasScheme || uri.hasAuthority || uri.hasQuery || uri.hasFragment) {
@@ -132,6 +261,7 @@ class ContractMockTransport extends ContractTransport {
   ContractMockTransport(
     DbContract contract,
     Future<http.Response> Function(http.Request) respond, {
-    super.basePath,
-  }) : super(contract, MockClient(respond));
+    String basePath = '',
+    Uri? origin,
+  }) : super._(contract, MockClient(respond), basePath, origin, false, true);
 }

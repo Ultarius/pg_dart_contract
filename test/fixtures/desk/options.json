@@ -3,7 +3,7 @@
   "callerRole": "desk_visitor",
   "rpcClass": "DeskRpc",
   "typedCalls": true,
-  "errors": {"enumName": "DeskError"},
+  "errors": {"enumName": "DeskError", "infrastructure": {"42501": [401, 403]}},
   "nestedNodes": {
     "declaredIn": "cards",
     "response": "ask",

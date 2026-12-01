@@ -1,6 +1,7 @@
 import 'model.dart';
 import 'operations.dart';
 import 'options.dart';
+import 'schema_policy.dart';
 import 'snapshot.dart';
 import 'sql_types.dart';
 import 'traits.dart';
@@ -11,6 +12,7 @@ String generateDartContract(Json contract, ContractOptions options) {
   if (contract['version'] != 1) {
     throw const FormatException('Unknown contract version');
   }
+  checkSchemas(contract, options);
   final schemas = (contract['schemas'] as Json?) ?? const {};
   final responses = (contract['responses'] as Json?) ?? const {};
   final nested = options.nestedNodes;
@@ -18,11 +20,17 @@ String generateDartContract(Json contract, ContractOptions options) {
       ? const <String, dynamic>{}
       : (contract[nested.declaredIn] as Json?) ?? const {};
   final dispatchers = options.dispatcherByRpc;
+  final operations = readOperations(contract, options);
   final typed = [
-    for (final operation in readOperations(contract, options))
-      if (operation.dispatcher?.inputClass != null) operation,
+    for (final operation in operations)
+      if (operation.dispatcher?.inputClass != null &&
+          !options.validateOnly.contains(operation.id))
+        operation,
   ];
-  final model = ResponseModel(unknownVariants: options.unknownVariants);
+  final model = ResponseModel(
+    unknownVariants: options.unknownVariants,
+    unknownResponseEnums: options.unknownResponseEnums,
+  );
   final rpcClass = dartName(options.rpcClass, upper: true);
   model.reserve('RpcCall', 'RPC helpers');
   model.reserve(rpcClass, 'RPC helpers');
@@ -45,11 +53,14 @@ String generateDartContract(Json contract, ContractOptions options) {
   final errors = options.errors == null
       ? const <String, int>{}
       : readErrors(contract, options);
-  final errorEnum = options.errors == null
+  if (options.errors case final config?
+      when errors.isEmpty && config.infrastructure.isEmpty) {
+    throw const FormatException('No errors are declared');
+  }
+  final errorEnum = errors.isEmpty
       ? null
       : dartName(options.errors!.enumName, upper: true);
   if (errorEnum != null) {
-    if (errors.isEmpty) throw const FormatException('No errors are declared');
     model.reserve(errorEnum, 'errors');
   }
   readTraits(contract, options);
@@ -76,7 +87,13 @@ String generateDartContract(Json contract, ContractOptions options) {
   final rpcs = _readRpcs(contract, options, model);
 
   for (final name in options.validateOnly) {
-    if (!schemas.containsKey(name)) {
+    if (!schemas.containsKey(name) &&
+        !operations.any(
+          (operation) =>
+              operation.action != null &&
+              operation.id == name &&
+              operation.inputSchema != null,
+        )) {
       throw FormatException('Unknown schema $name in validateOnly');
     }
   }
@@ -666,16 +683,27 @@ void _writeEnum(StringBuffer out, ValueType type) {
   final values = type.enumValues!;
   final name = type.name;
   out.writeln('\nenum $name {');
-  out.writeln('  ${values.values.join(', ')};');
+  out.writeln(
+    '  ${[...values.values, if (type.unknownEnumValue) 'unknown'].join(', ')};',
+  );
   out.writeln('\n  static $name fromWire(String value) => switch (value) {');
   for (final entry in values.entries) {
     out.writeln('    ${dartLiteral(entry.key)} => ${entry.value},');
   }
-  out.writeln("    _ => throw FormatException('Unknown $name value', value),");
+  out.writeln(
+    type.unknownEnumValue
+        ? '    _ => $name.unknown,'
+        : "    _ => throw FormatException('Unknown $name value', value),",
+  );
   out.writeln('  };');
   out.writeln('\n  String get wireValue => switch (this) {');
   for (final entry in values.entries) {
     out.writeln('    ${entry.value} => ${dartLiteral(entry.key)},');
+  }
+  if (type.unknownEnumValue) {
+    out.writeln(
+      "    $name.unknown => throw StateError('Unknown $name has no wire value'),",
+    );
   }
   out.writeln('  };\n}');
 }
@@ -753,11 +781,15 @@ $override  Map<String, dynamic> toJson() => {};
   final trackedFields = type.fields
       .where((field) => field.tracksPresence)
       .toList();
-  out.writeln(
-    trackedFields.isEmpty
-        ? '  const $name._({'
-        : '  const $name._(this._present, {',
-  );
+  // An open class keeps all of its JSON as the extra fields.
+  final keepsJson =
+      !type.open && type.fields.any((field) => field.type.keepsJson);
+  final json = type.open ? '_extra' : '_json';
+  final positional = [
+    if (trackedFields.isNotEmpty) 'this._present, ',
+    if (keepsJson) 'this._json, ',
+  ].join();
+  out.writeln('  const $name._($positional{');
   for (final field in type.fields) {
     out.writeln('    required this.${field.name},');
   }
@@ -774,6 +806,7 @@ $override  Map<String, dynamic> toJson() => {};
     }
     out.writeln('    },');
   }
+  if (keepsJson) out.writeln('    json,');
   for (final field in type.fields) {
     final key = dartLiteral(field.key);
     final access = 'json[$key]';
@@ -797,6 +830,7 @@ $override  Map<String, dynamic> toJson() => {};
   }
   if (type.open) out.writeln('  final Map<String, dynamic> _extra;');
   if (trackedFields.isNotEmpty) out.writeln('  final Set<String> _present;');
+  if (keepsJson) out.writeln('  final Map<String, dynamic> _json;');
   out.writeln('\n$override  Map<String, dynamic> toJson() => {');
   if (type.open) out.writeln('    ..._extra,');
   for (final field in type.fields) {
@@ -807,11 +841,13 @@ $override  Map<String, dynamic> toJson() => {};
         : field.required
         ? ''
         : 'if ($name != null) ';
-    final encode = _encode(
-      field.type,
-      name,
-      optional: !field.required && !field.tracksPresence,
-    );
+    final encode = field.type.keepsJson
+        ? '$json[$key]'
+        : _encode(
+            field.type,
+            name,
+            optional: !field.required && !field.tracksPresence,
+          );
     out.writeln('    $guard$key: $encode,');
   }
   out.writeln('  };\n}');

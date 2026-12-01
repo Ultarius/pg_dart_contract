@@ -36,6 +36,8 @@ addTearDown(transport.verify);
 
 The [notes fixture](test/fixtures/notes) and [tool/check_live.dart](tool/check_live.dart) are a complete example. The [desk fixture](test/fixtures/desk) adds two dispatchers, errors and nested nodes.
 
+Use `ContractTransport` on a dedicated RPC client, and pass the path it is mounted on as `basePath`, such as `/rest/v1`. When using `PostgrestClient`, pass `params: call.body`, even for a call with no arguments. A transport passed to `Supabase.initialize(httpClient: ...)` also receives auth, storage and table traffic. To share the client deliberately, also set an HTTP(S) `origin` and `passThroughUnmatched: true`. Only requests outside that origin or RPC path skip contract checks. Matching RPCs still check the method, request and applicable schema profile header. Origin binding also disables redirects for matched requests.
+
 ## RPC arguments
 
 | SQL type | Dart | JSON |
@@ -54,6 +56,8 @@ The [notes fixture](test/fixtures/notes) and [tool/check_live.dart](tool/check_l
 - **Required** arguments are non-null, because PostgreSQL does not record whether a function accepts `NULL`. When omission is also valid, declare `default null` to allow it.
 - **Optional** arguments are left out unless they are given, so PostgreSQL applies its default. `const RpcArgument<int>(null)` sends SQL `NULL` and `const RpcArgument(4)` sends a value.
 - **`VARIADIC`** arguments are refused, because named calls cannot pass them reliably.
+
+Set `strictNumbers: true` to reject raw SQL `bigint` and decimal or floating-point RPC types at the contract boundary, also as the columns of `RETURNS TABLE` and as `OUT` arguments. Declared JSON decimal fields must use strings. JSON integer fields need explicit bounds within JavaScript's safe integer range, or safe integer `const` or `enum` values. Declare exact money and large IDs as strings in both the SQL-facing API and JSON schema. The policy checks declared types and fields. Untyped JSON needs its own schema to get the same checks.
 
 ## Responses
 
@@ -74,14 +78,34 @@ Set `typedCalls` to give every `RpcCall` the type of its declared response, and 
 
 Set `unknownVariants` in a client that must outlive its server. Every sealed class then gets an `Unknown` variant that keeps the JSON of a new or undecodable value, with the error, and the values around it still decode. Validation stays strict.
 
+Set `unknownResponseEnums: true` to decode a new response enum label as `unknown`. `toJson()` of the response keeps the label it received, but the member itself has no wire value. If the app must show or forward an unknown label, use a string field. Request enums and runtime contract validation remain strict.
+
 ## Validation
 
 - **Violations** are `FormatException`s from the transport. A client that treats every transport error as being offline would hide them, so end each test with `verify`.
-- **Failures:** set `errors` to identify a failure by a stable code in one field of its body. An operation that declares its errors may answer with no others, and each needs its declared status. `unexercised` lists what no test has reached.
+- **Failures:** set `errors` to identify application failures by a stable code in one response field. An operation that declares its errors must use those codes and statuses. Declare native errors separately with `ErrorOptions.infrastructure` or JSON such as `"infrastructure": {"42501": [401, 403]}`. These match the top-level `code` and HTTP status and leave application coverage unchanged. With `field: 'code'`, one code cannot be both.
 - **Dispatchers:** set `dispatcher` when one RPC runs named actions, or `dispatchers` for several. `actionSnapshotSql` reads their input schemas from a table or through a function, and any other source can supply the section. A response is declared as `rpc.action`. `inputClass` generates a typed input for every action. The caller role must be able to execute the RPC.
 - **Nested nodes:** when a response schema does not describe its nodes, `nestedNodes` checks them. `recurse` takes paths such as `children`, `columns[].children` or `search`, `rejectUnknown` refuses undeclared types, and `requestPathField` names the request in errors. `nodeClass` generates a sealed class of the declared nodes.
-- **GET** is accepted for functions marked stable or immutable, with scalar arguments.
-- **Mounted APIs:** pass the mount path as `basePath`, such as `/rest/v1`.
+- **GET** is accepted for functions marked stable or immutable, with scalar arguments. Repeated query keys fail. Use JSON POST for arrays, object arguments, and explicit SQL `NULL`.
+- **Response representation:** singular `Accept` is rejected before sending when the declared response cannot be an object. CSV and plan representations are refused for JSON RPCs. `Accept-Profile` for GET and `Content-Profile` for POST must match the configured schema if supplied. Set the profile explicitly when the server's default differs from the contract.
+
+Schema declarations are checked at load time and before generation. The default dialect is Draft 7. Specify `$schema` for newer keywords such as `prefixItems`. Unknown keywords and unsupported formats are errors. Draft 7 asserts supported formats, including `uuid`. For newer drafts, use a `pattern` or Draft 7 if you need a format assertion, because the dependency can skip format checks inside composed schemas. Put schemas with runtime-only compositions such as `allOf` or `if`/`then`/`else` in `validateOnly`. Use the schema name for responses or `rpc.action` for dispatcher inputs, which `contractGaps` then lists as a gap.
+
+`ContractTransport.exercised` is for live coverage. `ContractMockTransport` and a transport wrapping `MockClient` report stub hits in `mockExercised` and leave `exercised` empty. Use `ContractMockTransport` for custom stubs, or pass `mock: true` for a client that wraps one. Pass the union of live sets to `DbContract.unexercised`.
+
+### Release compatibility
+
+Commit the snapshot and options of the oldest client release you still support. Compare that baseline with a fresh candidate in CI:
+
+```powershell
+dart run pg_dart_contract:check_compatibility baseline.json candidate.json options.json
+```
+
+Pass the baseline options as a fourth file when they differ. The checker looks for requests the candidate would reject, responses and nested nodes the older client cannot accept, and changed error codes or statuses. A response without a declaration is compared by its SQL type. Complex schema changes are reported for review. Keep running the older client's live tests for business behaviour.
+
+### Test views
+
+`generateDartTestReads` is a single-row helper for `package:postgres`. It supports text and UUID strings, integers, bigints, and booleans. Cast values to text in a test view when a stable textual representation is useful, such as an exact decimal. Use direct SQL for multi-row queries, native timestamps, enums, or richer projections.
 
 ## Develop
 
@@ -96,3 +120,5 @@ With Docker, Kiri or Podman, check the fixtures against real PostgreSQL 19 and P
 ```powershell
 dart run tool/check_live.dart
 ```
+
+The live command also runs [a booking suite with `dart test`](tool/live_booking_test.dart). It checks real JWT roles, retries, stale previews, row-level tenant isolation, concurrent booking, exact totals and outbox writes, a database constraint, and a time-driven worker. See [the live testing workflow](doc/operations.md#live-database-tests-in-dart).

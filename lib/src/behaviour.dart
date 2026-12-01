@@ -309,13 +309,20 @@ String stateSnapshotSql(
   String list(List<String> names) =>
       "array[${names.map((name) => "'$name'").join(', ')}]::text[]";
   return '''
+with recursive excluded(oid) as (
+  select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname || '.' || c.relname = any(${list(except)})
+  union
+  select i.inhrelid from excluded e join pg_inherits i on i.inhparent = e.oid
+  join pg_class child on child.oid = i.inhrelid and child.relispartition
+)
 select coalesce(jsonb_object_agg(name, hash), '{}') from (
   select n.nspname || '.' || c.relname as name, (xpath('/row/hash/text()', query_to_xml(format(
-    'select md5(string_agg(r::text, E''\\n'' order by r::text)) as hash from %I.%I r', n.nspname, c.relname),
+    'select md5(string_agg(r::text, E''\\n'' order by r::text)) as hash from only %I.%I r', n.nspname, c.relname),
     false, true, '')))[1]::text as hash
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
   where c.relkind = 'r' and n.nspname = any(${list(schemas)})
-    and n.nspname || '.' || c.relname <> all(${list(except)})
+    and not exists (select from excluded e where e.oid = c.oid)
 ) tables;
 ''';
 }

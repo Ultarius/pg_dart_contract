@@ -585,7 +585,8 @@ void main() {
     test('may answer with a declared or a common error', () async {
       final declared = await refuse(409, error('room_taken'));
       declared.verify();
-      expect(declared.exercised, {'act.book_room!room_taken'});
+      expect(declared.mockExercised, {'act.book_room!room_taken'});
+      expect(declared.exercised, isEmpty);
       (await refuse(401, error('sign_in'))).verify();
     });
 
@@ -618,7 +619,7 @@ void main() {
           refuse(status, error(hint), contract: contract);
       final declared = await answer(503, 'busy');
       declared.verify();
-      expect(declared.exercised, {'act.book_room!busy'});
+      expect(declared.mockExercised, {'act.book_room!busy'});
       for (final (status, hint, message) in [
         (503, 'surprise', 'undeclared error surprise'),
         (500, null, 'undeclared error null'),

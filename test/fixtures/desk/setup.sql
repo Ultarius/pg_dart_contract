@@ -51,7 +51,34 @@ create function desk_private.question_schema(p_name text) returns jsonb language
     else '{"type":"object","additionalProperties":false,"properties":{}}'::jsonb end
 $$;
 
-create function desk_api.act(p_do text, p_with jsonb) returns jsonb language sql as $$ select p_with $$;
+create table desk_private.audit_log (id integer) partition by range (id);
+create table desk_private.audit_segment partition of desk_private.audit_log
+  for values from (0) to (100) partition by range (id);
+create table desk_private.audit_leaf partition of desk_private.audit_segment
+  for values from (0) to (10);
+
+create function desk_api.act(p_do text, p_with jsonb) returns jsonb language plpgsql as $$
+begin
+  if p_do = 'close_desk' and current_user <> 'desk_visitor' then
+    raise insufficient_privilege using message = 'Only desk staff may close the desk';
+  end if;
+  if p_do = 'book_room' then
+    if jsonb_typeof(p_with) is distinct from 'object'
+       or p_with->'version' is distinct from '"v1"'::jsonb
+       or jsonb_typeof(p_with->'room') is distinct from 'string'
+       or (p_with->>'room') !~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+       or jsonb_typeof(p_with->'guests') is distinct from 'number'
+       or coalesce(p_with->>'mood', '') not in ('calm', 'in-progress') then
+      raise sqlstate 'PT400' using message = 'Invalid booking input';
+    end if;
+    if (p_with->>'guests')::numeric < 1 or mod((p_with->>'guests')::numeric, 1) <> 0 then
+      raise sqlstate 'PT400' using message = 'Invalid guest count';
+    end if;
+    return jsonb_build_object('reference', 'demo-booking', 'guests', p_with->'guests');
+  end if;
+  return p_with;
+end;
+$$;
 create function desk_api.ask(question text, details jsonb, p_limit integer default 10) returns jsonb language sql stable as $$ select details $$;
 create function desk_api.opening_day() returns date language sql stable as $$ select date '2026-01-01' $$;
 create function desk_api.raw(p_filter jsonb) returns jsonb language sql stable as $$ select p_filter $$;

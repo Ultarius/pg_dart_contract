@@ -54,15 +54,21 @@ Iterable<Json> callableRpcs(Json contract, ContractOptions options) =>
     );
 
 /// The operations [ContractOptions.callerRole] may call, in a stable order.
-List<Operation> readOperations(Json contract, ContractOptions options) {
+List<Operation> readOperations(
+  Json contract,
+  ContractOptions options, {
+  bool requireDispatchers = true,
+}) {
   final dispatchers = options.dispatcherByRpc;
   final rpcs = {
     for (final rpc in callableRpcs(contract, options))
       rpc['name'] as String: rpc,
   };
-  for (final rpc in dispatchers.keys) {
-    if (!rpcs.containsKey(rpc)) {
-      throw FormatException('Unknown dispatcher RPC $rpc');
+  if (requireDispatchers) {
+    for (final rpc in dispatchers.keys) {
+      if (!rpcs.containsKey(rpc)) {
+        throw FormatException('Unknown dispatcher RPC $rpc');
+      }
     }
   }
   return [
@@ -107,7 +113,21 @@ List<String> commonErrors(Json contract) =>
 
 /// The HTTP status of every declared error, once the declarations agree.
 Map<String, int> readErrors(Json contract, ContractOptions options) {
+  for (final entry
+      in (options.errors?.infrastructure ?? const <String, Set<int>>{})
+          .entries) {
+    if (entry.key.isEmpty ||
+        entry.value.isEmpty ||
+        entry.value.any((status) => status < 400 || status >= 600)) {
+      throw FormatException('Invalid infrastructure error ${entry.key}');
+    }
+  }
   final catalog = (contract['errors'] as Json?) ?? const {};
+  if (options.errors case ErrorOptions(field: 'code', :final infrastructure)) {
+    for (final error in infrastructure.keys.where(catalog.containsKey)) {
+      throw FormatException('Error $error is also an infrastructure error');
+    }
+  }
   final operations = readOperations(contract, options);
   final ids = {for (final operation in operations) operation.id};
   for (final id in ((contract['operationErrors'] as Json?) ?? const {}).keys) {
