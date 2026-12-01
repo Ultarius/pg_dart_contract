@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:json_schema/json_schema.dart';
 
+import 'operations.dart';
 import 'options.dart';
 import 'sql_types.dart';
 
@@ -39,10 +40,24 @@ final class DbContract {
       });
     }
 
-    _actions = _schemas(
-      snapshot['actions'],
-      (entry) => entry['schema'] as Json,
-    );
+    _actions = {
+      for (final dispatcher in _dispatchers.values)
+        dispatcher.rpc: {
+          for (final entry
+              in ((snapshot[dispatcher.section] as Json?) ?? const {}).entries)
+            if (entry.value['schema'] case final Json schema)
+              entry.key: JsonSchema.create(schema),
+        },
+    };
+    if (options.errors != null) {
+      _errors = readErrors(snapshot, options);
+      _common = commonErrors(snapshot).toSet();
+      for (final operation in readOperations(snapshot, options)) {
+        if (operation.errors case final errors?) {
+          _operationErrors[operation.id] = errors.toSet();
+        }
+      }
+    }
     final schemas = _schemas(snapshot['schemas'], (entry) => entry);
     _responses = _references(snapshot['responses'], schemas);
     final nodes = options.nestedNodes;
@@ -55,21 +70,67 @@ final class DbContract {
   final _requests = <String, JsonSchema>{};
   final _mediaTypes = <String, String>{};
   final _readOnly = <String>{};
-  late final Map<String, JsonSchema> _actions;
+  late final _dispatchers = options.dispatcherByRpc;
+  late final Map<String, Map<String, JsonSchema>> _actions;
   late final Map<String, JsonSchema> _responses;
   late final Map<String, JsonSchema> _nodes;
 
+  var _errors = const <String, int>{};
+  var _common = const <String>{};
+  final _operationErrors = <String, Set<String>>{};
+
   Set<String> get declaredResponses => _responses.keys.toSet();
+
+  /// Every declared error of an operation, such as `submit.confirm_import!stale_preview`.
+  Set<String> get declaredErrors => {
+    for (final entry in _operationErrors.entries)
+      for (final error in entry.value) '${entry.key}!$error',
+  };
+
+  /// The declared responses and errors that [exercised], of one transport or several,
+  /// leaves out.
+  Set<String> unexercised(Iterable<String> exercised) =>
+      {...declaredResponses, ...declaredErrors}.difference(exercised.toSet());
+
+  /// Returns the declared error a refused call answered with, when there is one. An
+  /// operation that declares its errors may answer with no other.
+  String? validateError(String rpc, Object? request, int status, Object? body) {
+    final field = options.errors?.field;
+    if (field == null ||
+        body is! Json ||
+        !body.containsKey('code') ||
+        !body.containsKey('message')) {
+      return null;
+    }
+    final dispatcher = _dispatchers[rpc];
+    final id = dispatcher == null || request is! Json
+        ? rpc
+        : '$rpc.${request[dispatcher.key]}';
+    final error = body[field];
+    final declared = _operationErrors[id];
+    if (declared != null &&
+        !declared.contains(error) &&
+        !_common.contains(error)) {
+      throw FormatException(
+        '$id answered $status with the undeclared error $error: ${body['message']}',
+      );
+    }
+    if (_errors[error] case final expected? when expected != status) {
+      throw FormatException(
+        '$id answered $error with status $status instead of $expected',
+      );
+    }
+    return declared?.contains(error) == true ? '$id!$error' : null;
+  }
 
   void validateRequest(String rpc, Object? body) {
     final schema = _requests[rpc];
     if (schema == null) throw FormatException('Unknown RPC $rpc');
     _validate('$rpc request', schema, body);
-    final dispatcher = options.dispatcher;
-    if (dispatcher != null && rpc == dispatcher.rpc) {
+    if (_dispatchers[rpc] case final dispatcher?) {
       final payload = body as Json;
       final action = payload[dispatcher.key];
-      final actionSchema = _actions[action];
+      final actionSchema = _actions[rpc]![action];
       if (actionSchema == null) throw FormatException('Unknown action $action');
       _validate('$action input', actionSchema, payload[dispatcher.input]);
     }
@@ -101,8 +162,8 @@ final class DbContract {
 
   /// Returns the response declaration exercised by a successful call, when present.
   String? validateResponse(String rpc, Json request, Object? body) {
-    final dispatcher = options.dispatcher;
-    final actionKey = dispatcher != null && rpc == dispatcher.rpc
+    final dispatcher = _dispatchers[rpc];
+    final actionKey = dispatcher != null
         ? '$rpc.${request[dispatcher.key]}'
         : rpc;
     final key =

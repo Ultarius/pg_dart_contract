@@ -1,6 +1,6 @@
 # PostgreSQL contracts for Dart
 
-Exports PostgreSQL API metadata, generates Dart RPC calls and response classes from a committed contract, and checks PostgREST requests and responses against it.
+Exports PostgreSQL API metadata, generates Dart RPC calls and response classes from a committed contract, and checks PostgREST requests and responses against it. It can also generate typed action inputs and stable error codes, test declared behaviour such as roles and repeated calls, and fail when a new operation is not declared.
 
 It is a development dependency. The generated client code imports nothing. Generated test readers use the `postgres` package and belong in a test project.
 
@@ -17,7 +17,8 @@ dev_dependencies:
 1. **Configure.** Build `ContractOptions`, in Dart or with `ContractOptions.fromJson`, with the API schema, the caller role and the generated class names.
 2. **Snapshot.** Run `catalogSnapshotSql(options)` on the migrated database. Add the project's own sections and its declared response schemas with `mergeSnapshot`, where a repeated section is an error, and write `encodeSnapshot` to a committed file. The snapshot records grants, so the project's own policy tests can evaluate them.
 3. **Generate.** Run `generateDartContract`, and `generateDartTestReads` for declared test views. Commit the output and compare it in CI with `syncContractFile`. This step needs no database.
-4. **Verify.** Use `DbContract` through `ContractTransport` around real HTTP, and through `ContractMockTransport` around stubs. Check that the live tests exercised every one of `declaredResponses`.
+4. **Verify.** Use `DbContract` through `ContractTransport` around real HTTP, and through `ContractMockTransport` around stubs. Check that the live tests exercised every one of `declaredResponses`, and of `declaredErrors` when errors are declared.
+5. **Cover.** Compare `contractGaps` with a committed file through `syncCoverageFile` in CI, and run `behaviourChecks` for declared traits. [Operations](doc/operations.md) explains both.
 
 ```dart
 const options = ContractOptions(
@@ -33,7 +34,7 @@ final transport = ContractTransport(contract, http.Client());
 addTearDown(transport.verify);
 ```
 
-The [notes fixture](test/fixtures/notes) and [tool/check_live.dart](tool/check_live.dart) are a complete example.
+The [notes fixture](test/fixtures/notes) and [tool/check_live.dart](tool/check_live.dart) are a complete example. The [desk fixture](test/fixtures/desk) adds two dispatchers, errors and nested nodes.
 
 ## RPC arguments
 
@@ -68,13 +69,16 @@ Declare the JSON that PostgREST sends for every function that does not return `j
 
 A value that does not fit is a `FormatException` that names the field. Use JSON Schema for rules beyond Dart's type system. Unsupported shapes are refused with the RPC or field name. Generated code passes the recommended lints.
 
+Set `typedCalls` to give every `RpcCall` the type of its declared response, and a `decode` for it.
+
 Set `unknownVariants` in a client that must outlive its server. Every sealed class then gets an `Unknown` variant that keeps the JSON of a new or undecodable value, with the error, and the values around it still decode. Validation stays strict.
 
 ## Validation
 
 - **Violations** are `FormatException`s from the transport. A client that treats every transport error as being offline would hide them, so end each test with `verify`.
-- **Dispatchers:** set `dispatcher` when one RPC runs named actions, and add an `actions` section with the input schema of each. A response is declared as `rpc.action`.
-- **Nested nodes:** when a response schema does not describe its nodes, `nestedNodes` checks them. `recurse` takes paths such as `children`, `columns[].children` or `search`, `rejectUnknown` refuses undeclared types, and `requestPathField` names the request in errors.
+- **Failures:** set `errors` to identify a failure by a stable code in one field of its body. An operation that declares its errors may answer with no others, and each needs its declared status. `unexercised` lists what no test has reached.
+- **Dispatchers:** set `dispatcher` when one RPC runs named actions, or `dispatchers` for several. `actionSnapshotSql` reads their input schemas from a table or through a function, and any other source can supply the section. A response is declared as `rpc.action`. `inputClass` generates a typed input for every action. The caller role must be able to execute the RPC.
+- **Nested nodes:** when a response schema does not describe its nodes, `nestedNodes` checks them. `recurse` takes paths such as `children`, `columns[].children` or `search`, `rejectUnknown` refuses undeclared types, and `requestPathField` names the request in errors. `nodeClass` generates a sealed class of the declared nodes.
 - **GET** is accepted for functions marked stable or immutable, with scalar arguments.
 - **Mounted APIs:** pass the mount path as `basePath`, such as `/rest/v1`.
 
@@ -86,7 +90,7 @@ dart analyze --fatal-infos
 dart test
 ```
 
-With Docker, Kiri or Podman, check the notes fixture against real PostgreSQL 19 and PostgREST:
+With Docker, Kiri or Podman, check the fixtures against real PostgreSQL 19 and PostgREST:
 
 ```powershell
 dart run tool/check_live.dart

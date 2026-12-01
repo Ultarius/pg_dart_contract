@@ -63,8 +63,11 @@ final class RpcDef {
 }
 
 final class TypeDef {
-  const TypeDef(this.name, this.fields, this.open);
+  const TypeDef(this.name, this.fields, this.open, {this.input = false});
   final String name;
+
+  /// Built by the caller, rather than decoded from a response.
+  final bool input;
   final List<FieldDef> fields;
   final bool open;
 }
@@ -85,7 +88,18 @@ final class UnionDef {
 }
 
 final class FieldDef {
-  const FieldDef(this.key, this.name, this.type, {required this.required});
+  const FieldDef(
+    this.key,
+    this.name,
+    this.type, {
+    required this.required,
+    this.constant,
+  });
+
+  /// The only value a required input field takes, which the generated code fills in. A
+  /// boolean stays an argument, because it usually records consent.
+  final Object? constant;
+
   final String key;
   final String name;
   final ValueType type;
@@ -107,6 +121,9 @@ final class ResponseModel {
   /// The unions each generated class belongs to.
   final unions = <String, List<String>>{};
   final _names = <String>{};
+  String? _input;
+  final _inputEnumNames = Map<Json, String>.identity();
+  final _sharedEnums = <String, ValueType>{};
   final _planned = <String, String>{};
   final _argumentEnums = <String, ValueType>{};
 
@@ -171,6 +188,65 @@ final class ResponseModel {
     roots[key] = _read(schema, key, name, scope);
   }
 
+  /// Names an enum after its property when every input gives that property the same values,
+  /// and after its own input otherwise. [prefix] keeps short names out of the library.
+  void planInputEnums(String prefix, Iterable<Json> inputs) {
+    final uses = <String, List<(Json, String)>>{};
+    void visit(Object? schema, String? key) {
+      if (schema is! Json) return;
+      if (schema['enum'] case final List values when key != null) {
+        final strings = values.whereType<String>().toList();
+        (uses[key] ??= []).add((schema, jsonEncode(strings)));
+      }
+      visit(schema['items'], key);
+      for (final entry
+          in ((schema['properties'] as Json?) ?? const {}).entries) {
+        visit(entry.value, entry.key);
+      }
+    }
+
+    for (final input in inputs) {
+      visit(input, null);
+    }
+    for (final entry in uses.entries) {
+      final name = dartName('${prefix}_${entry.key}', upper: true);
+      final values = {for (final (_, value) in entry.value) value};
+      if (values.length > 1 || _names.contains(name)) continue;
+      for (final (schema, _) in entry.value) {
+        _inputEnumNames[schema] = name;
+      }
+    }
+  }
+
+  /// Reads the input of an action, or says why it has no Dart class. Generating it is
+  /// optional, so an unsupported shape does not stop the rest of the contract.
+  ({ValueType? type, String? gap}) readInput(String name, Json schema) {
+    final names = {..._names};
+    final count = declarations.length;
+    final shared = {..._sharedEnums};
+    _input = name;
+    try {
+      final scope = _Scope(this, name, _definitions(schema));
+      final type = _read(schema, name, name, scope);
+      if (type.kind == ValueKind.dto && !type.nullable) {
+        return (type: type, gap: null);
+      }
+      throw FormatException('Unsupported input $name');
+    } on FormatException catch (error) {
+      if (error.message.startsWith('Duplicate Dart type')) rethrow;
+      _names
+        ..clear()
+        ..addAll(names);
+      declarations.removeRange(count, declarations.length);
+      _sharedEnums
+        ..clear()
+        ..addAll(shared);
+      return (type: null, gap: '${error.message}.');
+    } finally {
+      _input = null;
+    }
+  }
+
   ValueType _read(Json schema, String path, String name, _Scope scope) {
     if (schema[r'$ref'] case final String ref) return scope.resolve(ref, path);
     // Alternatives beside a declared type only narrow it, which the validator checks.
@@ -193,7 +269,14 @@ final class ResponseModel {
           (listsNull && !nullable)) {
         throw FormatException('Unsupported enum in $path');
       }
-      final result = _enumeration(name, strings, path);
+      final sharedName = _inputEnumNames[schema];
+      final result = sharedName == null
+          ? _enumeration(name, strings, path)
+          : _sharedEnums[sharedName] ??= _enumeration(
+              sharedName,
+              strings,
+              path,
+            );
       return listsNull ? result.asNullable() : result;
     }
     final result = switch (present.toList()) {
@@ -273,6 +356,7 @@ final class ResponseModel {
       'toJson',
       'fromJson',
       if (open) 'extra',
+      if (name == _input) ...{'action', 'call'},
     };
     final fields = <FieldDef>[];
     for (final entry in properties.entries) {
@@ -291,10 +375,16 @@ final class ResponseModel {
             scope,
           ),
           required: required.contains(entry.key),
+          constant:
+              _input != null &&
+                  required.contains(entry.key) &&
+                  entry.value['const'] is! bool
+              ? entry.value['const']
+              : null,
         ),
       );
     }
-    declarations.add(TypeDef(name, fields, open));
+    declarations.add(TypeDef(name, fields, open, input: _input != null));
     return ValueType(ValueKind.dto, name);
   }
 
@@ -323,6 +413,9 @@ final class ResponseModel {
   }
 
   ValueType _union(List<Json> options, String path, String name, _Scope scope) {
+    if (_input != null) {
+      throw FormatException('Unsupported alternatives in $path');
+    }
     final shapes = [for (final option in options) scope.shape(option)];
     if (shapes.any(
       (shape) => shape['type'] != 'object' || shape['properties'] is! Json,

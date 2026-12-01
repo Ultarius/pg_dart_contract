@@ -1,0 +1,39 @@
+{
+  "responses": {
+    "act.book_room": "Booking",
+    "ask.free_rooms": "Rooms",
+    "opening_day": "OpeningDay"
+  },
+  "cards": {"room": "RoomCard", "notice": "NoticeCard"},
+  "operationErrors": {
+    "*": ["sign_in"],
+    "ask.free_rooms": ["closed_day"],
+    "opening_day": []
+  },
+  "schemas": {
+    "Booking": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "guests"],
+      "properties": {"reference": {"type": "string"}, "guests": {"type": "integer"}}
+    },
+    "OpeningDay": {"type": "string"},
+    "Rooms": {
+      "type": "object",
+      "required": ["cards"],
+      "properties": {"cards": {"type": "array", "items": {"type": "object"}}}
+    },
+    "RoomCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "name", "seats"],
+      "properties": {"type": {"type": "string", "const": "room"}, "name": {"type": "string"}, "seats": {"type": "integer"}}
+    },
+    "NoticeCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {"type": {"type": "string", "const": "notice"}, "text": {"type": "string"}}
+    }
+  }
+}

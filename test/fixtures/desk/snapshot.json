@@ -1,0 +1,353 @@
+{
+  "actions": {
+    "book_room": {
+      "errors": [
+        "room_taken",
+        "too_many_guests"
+      ],
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "agreed": {
+            "const": true,
+            "type": "boolean"
+          },
+          "contact": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "phone": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "guests": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mood": {
+            "enum": [
+              "calm",
+              "in-progress"
+            ],
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "const": "v1"
+          }
+        },
+        "required": [
+          "version",
+          "room",
+          "guests",
+          "mood"
+        ],
+        "type": "object"
+      }
+    },
+    "close_desk": {
+      "errors": [],
+      "schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "traits": {
+        "idempotent": true
+      }
+    },
+    "free_text": {
+      "schema": {
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    "paint_room": {
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "enum": [
+              "red",
+              "blue"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "pay": {
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "method": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "card": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "card"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "iban": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "iban"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      }
+    },
+    "rate_room": {
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "enum": [
+              "red"
+            ],
+            "type": "string"
+          },
+          "mood": {
+            "enum": [
+              "calm",
+              "in-progress"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "mood"
+        ],
+        "type": "object"
+      }
+    },
+    "undescribed": {
+      "schema": null
+    }
+  },
+  "anonymousExecutable": [
+    "desk_api.act(text,jsonb)",
+    "desk_api.ask(text,jsonb,integer)",
+    "desk_api.opening_day()",
+    "desk_api.raw(jsonb)",
+    "desk_private.question_schema(text)"
+  ],
+  "apiUsageGrants": [
+    {
+      "grantable": false,
+      "role": "desk_visitor"
+    },
+    {
+      "grantable": false,
+      "role": "postgres"
+    }
+  ],
+  "errors": {
+    "closed_day": {
+      "status": 404
+    },
+    "room_taken": {
+      "status": 409
+    },
+    "sign_in": {
+      "status": 401
+    },
+    "too_many_guests": {
+      "status": 422
+    }
+  },
+  "questions": {
+    "close_desk": {
+      "schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "free_rooms": {
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "day": {
+            "format": "date",
+            "type": "string"
+          }
+        },
+        "required": [
+          "day"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "rpcs": {
+    "desk_api.act(text,jsonb)": {
+      "arguments": "p_do text, p_with jsonb",
+      "effectiveExecute": {
+        "desk_visitor": true
+      },
+      "executeGrants": [
+        {
+          "grantable": false,
+          "role": "desk_visitor"
+        },
+        {
+          "grantable": false,
+          "role": "postgres"
+        }
+      ],
+      "kind": "f",
+      "name": "act",
+      "parameters": [
+        {
+          "name": "p_do",
+          "required": true,
+          "type": "text"
+        },
+        {
+          "name": "p_with",
+          "required": true,
+          "type": "jsonb"
+        }
+      ],
+      "returns": "jsonb",
+      "volatility": "v"
+    },
+    "desk_api.ask(text,jsonb,integer)": {
+      "arguments": "question text, details jsonb, p_limit integer DEFAULT 10",
+      "effectiveExecute": {
+        "desk_visitor": true
+      },
+      "executeGrants": [
+        {
+          "grantable": false,
+          "role": "desk_visitor"
+        },
+        {
+          "grantable": false,
+          "role": "postgres"
+        }
+      ],
+      "kind": "f",
+      "name": "ask",
+      "parameters": [
+        {
+          "name": "question",
+          "required": true,
+          "type": "text"
+        },
+        {
+          "name": "details",
+          "required": true,
+          "type": "jsonb"
+        },
+        {
+          "name": "p_limit",
+          "required": false,
+          "type": "integer"
+        }
+      ],
+      "returns": "jsonb",
+      "volatility": "s"
+    },
+    "desk_api.opening_day()": {
+      "arguments": "",
+      "effectiveExecute": {
+        "desk_visitor": true
+      },
+      "executeGrants": [
+        {
+          "grantable": false,
+          "role": "desk_visitor"
+        },
+        {
+          "grantable": false,
+          "role": "postgres"
+        }
+      ],
+      "kind": "f",
+      "name": "opening_day",
+      "parameters": [],
+      "returns": "date",
+      "volatility": "s"
+    },
+    "desk_api.raw(jsonb)": {
+      "arguments": "p_filter jsonb",
+      "effectiveExecute": {
+        "desk_visitor": true
+      },
+      "executeGrants": [
+        {
+          "grantable": false,
+          "role": "desk_visitor"
+        },
+        {
+          "grantable": false,
+          "role": "postgres"
+        }
+      ],
+      "kind": "f",
+      "name": "raw",
+      "parameters": [
+        {
+          "name": "p_filter",
+          "required": true,
+          "type": "jsonb"
+        }
+      ],
+      "returns": "jsonb",
+      "volatility": "s"
+    }
+  },
+  "version": 1
+}

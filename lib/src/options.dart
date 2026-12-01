@@ -10,10 +10,13 @@ final class ContractOptions {
     this.readsClass = 'TestHarnessDb',
     this.generatorPath = 'pg_dart_contract',
     this.dispatcher,
+    this.dispatchers = const [],
     this.nestedNodes,
     this.objectForUndeclaredResponse = false,
     this.validateOnly = const {},
     this.unknownVariants = false,
+    this.typedCalls = false,
+    this.errors,
   });
 
   factory ContractOptions.fromJson(Json json) => ContractOptions(
@@ -25,14 +28,13 @@ final class ContractOptions {
     readsClass: json['readsClass'] as String? ?? 'TestHarnessDb',
     generatorPath: json['generatorPath'] as String? ?? 'pg_dart_contract',
     dispatcher: switch (json['dispatcher']) {
-      final Json config => DispatcherOptions(
-        rpc: config['rpc'] as String,
-        key: config['key'] as String,
-        input: config['input'] as String,
-        decoder: config['decoder'] as String,
-      ),
+      final Json config => DispatcherOptions.fromJson(config),
       _ => null,
     },
+    dispatchers: [
+      for (final config in (json['dispatchers'] as List?) ?? const [])
+        DispatcherOptions.fromJson(config as Json),
+    ],
     nestedNodes: switch (json['nestedNodes']) {
       final Json config => NestedNodesOptions(
         declaredIn: config['declaredIn'] as String,
@@ -48,12 +50,21 @@ final class ContractOptions {
         },
         rejectUnknown: config['rejectUnknown'] == true,
         requestPathField: config['requestPathField'] as String?,
+        nodeClass: config['nodeClass'] as String?,
       ),
       _ => null,
     },
     objectForUndeclaredResponse: json['objectForUndeclaredResponse'] == true,
     validateOnly: {...?(json['validateOnly'] as List?)?.cast<String>()},
     unknownVariants: json['unknownVariants'] == true,
+    typedCalls: json['typedCalls'] == true,
+    errors: switch (json['errors']) {
+      final Json config => ErrorOptions(
+        enumName: config['enumName'] as String,
+        field: config['field'] as String? ?? 'hint',
+      ),
+      _ => null,
+    },
   );
 
   final String schema;
@@ -64,7 +75,22 @@ final class ContractOptions {
   final String readsClass;
   final String generatorPath;
   final DispatcherOptions? dispatcher;
+
+  /// Further dispatchers, for an API with more than one.
+  final List<DispatcherOptions> dispatchers;
   final NestedNodesOptions? nestedNodes;
+
+  Map<String, DispatcherOptions> get dispatcherByRpc {
+    final result = <String, DispatcherOptions>{};
+    for (final config in [?dispatcher, ...dispatchers]) {
+      if (result.containsKey(config.rpc)) {
+        throw FormatException('Duplicate dispatcher RPC ${config.rpc}');
+      }
+      result[config.rpc] = config;
+    }
+    return result;
+  }
+
   final bool objectForUndeclaredResponse;
 
   /// Schemas that check responses but get no Dart classes.
@@ -73,6 +99,22 @@ final class ContractOptions {
   /// Gives every sealed class a variant that keeps the JSON it cannot decode, so a
   /// newer server does not break an older client. Validation stays strict.
   final bool unknownVariants;
+
+  /// Gives every call the type of its declared response, and a decoder for it.
+  final bool typedCalls;
+
+  /// How a failed call says which declared error it is.
+  final ErrorOptions? errors;
+}
+
+/// PostgREST answers a failure with `{code, message, details, hint}`. The message is for
+/// people and may change, so one field carries a stable identifier instead, such as
+/// `raise exception using errcode = 'PT409', message = '…', hint = 'stale_preview'`.
+final class ErrorOptions {
+  const ErrorOptions({required this.enumName, this.field = 'hint'});
+
+  final String enumName;
+  final String field;
 }
 
 final class DispatcherOptions {
@@ -80,13 +122,35 @@ final class DispatcherOptions {
     required this.rpc,
     required this.key,
     required this.input,
-    required this.decoder,
+    this.decoder,
+    this.section = 'actions',
+    this.inputClass,
+    this.inputPrefix = '',
   });
+
+  factory DispatcherOptions.fromJson(Json json) => DispatcherOptions(
+    rpc: json['rpc'] as String,
+    key: json['key'] as String,
+    input: json['input'] as String,
+    decoder: json['decoder'] as String?,
+    section: json['section'] as String? ?? 'actions',
+    inputClass: json['inputClass'] as String?,
+    inputPrefix: json['inputPrefix'] as String? ?? '',
+  );
 
   final String rpc;
   final String key;
   final String input;
-  final String decoder;
+  final String? decoder;
+
+  /// The snapshot section that holds the input schemas of the actions.
+  final String section;
+
+  /// Generates a typed input for every action, as the variants of this sealed class.
+  final String? inputClass;
+
+  /// Keeps the inputs of two dispatchers with the same action apart.
+  final String inputPrefix;
 }
 
 final class NestedNodesOptions {
@@ -97,6 +161,7 @@ final class NestedNodesOptions {
     this.recurse = const {},
     this.rejectUnknown = false,
     this.requestPathField,
+    this.nodeClass,
   });
 
   final String declaredIn;
@@ -112,4 +177,7 @@ final class NestedNodesOptions {
 
   /// The request field that names the response in error messages, such as a route.
   final String? requestPathField;
+
+  /// Generates a sealed class of the declared nodes, and a function that lists them.
+  final String? nodeClass;
 }

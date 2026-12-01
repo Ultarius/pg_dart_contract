@@ -71,6 +71,7 @@ Future<void> _check(_Stack stack, Directory temp) async {
     throw StateError('The generated API exposed an ungranted RPC.');
   }
 
+  await _checkAdapters(stack);
   await stack.compose(['up', '-d', '--wait', 'api']);
   final address = await stack.compose(['port', 'api', '3000']);
   final probe = File('${temp.path}/probe.dart');
@@ -83,6 +84,25 @@ Future<void> _check(_Stack stack, Directory temp) async {
   ]);
   if (result.exitCode != 0) {
     throw StateError('${result.stderr}${result.stdout}');
+  }
+
+  // The same calls, with the response type of each.
+  final typed = File('${temp.path}/typed_probe.dart');
+  const typedOptions = ContractOptions(
+    schema: 'notes_api',
+    callerRole: 'notes_guest',
+    rpcClass: 'NotesRpc',
+    typedCalls: true,
+  );
+  await typed.writeAsString(
+    "import 'dart:io';\nimport 'dart:convert';\n${generateDartContract(snapshot, typedOptions)}\n${await _fixture('typed_probe.txt')}\n",
+  );
+  final typedResult = await Process.run(Platform.resolvedExecutable, [
+    typed.path,
+    'http://$address',
+  ]);
+  if (typedResult.exitCode != 0) {
+    throw StateError('${typedResult.stderr}${typedResult.stdout}');
   }
 
   final calls = (jsonDecode(result.stdout as String) as List)
@@ -111,6 +131,90 @@ Future<void> _check(_Stack stack, Directory temp) async {
   stdout.writeln(
     'Generated and validated ${calls.length} calls across ${exercised.length} live RPCs.',
   );
+}
+
+/// A database that publishes its actions in a table and through a function.
+Future<void> _checkAdapters(_Stack stack) async {
+  await stack.sql('postgres', 'create database desk');
+  await stack.sql('desk', await _fixture('setup.sql', 'desk'));
+  final options = ContractOptions.fromJson(
+    _json(await _fixture('options.json', 'desk')),
+  );
+  final snapshot = mergeSnapshot([
+    _json(await stack.sql('desk', catalogSnapshotSql(options))),
+    _json(
+      await stack.sql(
+        'desk',
+        actionSnapshotSql(
+          const ActionSource.table(
+            'desk_private.writes',
+            errors: 'errors',
+            traits: 'traits',
+          ),
+        ),
+      ),
+    ),
+    _json(await stack.sql('desk', errorSnapshotSql('desk_private.errors'))),
+    _json(
+      await stack.sql(
+        'desk',
+        actionSnapshotSql(
+          const ActionSource.function(
+            'desk_private.question_schema',
+            relation: 'desk_private.questions',
+            key: 'name',
+          ),
+          section: 'questions',
+        ),
+      ),
+    ),
+  ]);
+  final expected = _json(await _fixture('snapshot.json', 'desk'));
+  final responses = _json(await _fixture('responses.json', 'desk'));
+  for (final section in ['actions', 'errors', 'questions']) {
+    if (encodeSnapshot({'value': snapshot[section]}) !=
+        encodeSnapshot({'value': expected[section]})) {
+      throw StateError(
+        'The adapter read other $section:\n${encodeSnapshot({'value': snapshot[section]})}',
+      );
+    }
+  }
+  if (generateDartContract({...snapshot, ...responses}, options) !=
+      generateDartContract({...expected, ...responses}, options)) {
+    throw StateError('The live desk generates other code than its fixture.');
+  }
+  final state = stateSnapshotSql(
+    ['desk_private'],
+    except: ['desk_private.errors'],
+  );
+  final before = await stack.sql('desk', state);
+  if (!before.contains('desk_private.writes') ||
+      before.contains('desk_private.errors') ||
+      before != await stack.sql('desk', state)) {
+    throw StateError('The state of the desk is not stable: $before');
+  }
+  await stack.sql('desk', "insert into desk_private.questions values ('new')");
+  if (before == await stack.sql('desk', state)) {
+    throw StateError('A written row did not change the state.');
+  }
+  await stack.sql(
+    'desk',
+    "delete from desk_private.questions where name = 'new'",
+  );
+  if (before != await stack.sql('desk', state)) {
+    throw StateError('The same rows have another state.');
+  }
+  var refused = false;
+  try {
+    await stack.sql(
+      'desk',
+      "insert into desk_private.writes select action || '', schema from desk_private.writes limit 1;\n"
+          '${actionSnapshotSql(const ActionSource.table('desk_private.writes'))}',
+    );
+  } on StateError {
+    refused = true;
+  }
+  if (!refused) throw StateError('An action published twice was accepted.');
 }
 
 /// What only a real catalog can show about the arguments of a function.
@@ -150,8 +254,8 @@ void _checkCatalog(Map<String, dynamic> metadata) {
 Map<String, dynamic> _json(String source) =>
     jsonDecode(source) as Map<String, dynamic>;
 
-Future<String> _fixture(String name) =>
-    File('${_root.path}/test/fixtures/notes/$name').readAsString();
+Future<String> _fixture(String name, [String project = 'notes']) =>
+    File('${_root.path}/test/fixtures/$project/$name').readAsString();
 
 final class _Stack {
   _Stack(this.engine);

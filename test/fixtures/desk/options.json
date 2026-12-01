@@ -1,0 +1,18 @@
+{
+  "schema": "desk_api",
+  "callerRole": "desk_visitor",
+  "rpcClass": "DeskRpc",
+  "typedCalls": true,
+  "errors": {"enumName": "DeskError"},
+  "nestedNodes": {
+    "declaredIn": "cards",
+    "response": "ask",
+    "list": "cards",
+    "recurse": {"group": "children", "tabs": "tabs[].cards"},
+    "nodeClass": "Card"
+  },
+  "dispatchers": [
+    {"rpc": "act", "key": "p_do", "input": "p_with", "inputClass": "DeskAction"},
+    {"rpc": "ask", "key": "question", "input": "details", "section": "questions", "inputClass": "DeskQuestion", "inputPrefix": "ask"}
+  ]
+}

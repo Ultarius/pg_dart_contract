@@ -1,7 +1,9 @@
 import 'model.dart';
+import 'operations.dart';
 import 'options.dart';
 import 'snapshot.dart';
 import 'sql_types.dart';
+import 'traits.dart';
 
 export 'reads.dart' show generateDartTestReads;
 
@@ -15,20 +17,50 @@ String generateDartContract(Json contract, ContractOptions options) {
   final nodes = nested == null
       ? const <String, dynamic>{}
       : (contract[nested.declaredIn] as Json?) ?? const {};
-  final dispatcher = options.dispatcher;
+  final dispatchers = options.dispatcherByRpc;
+  final typed = [
+    for (final operation in readOperations(contract, options))
+      if (operation.dispatcher?.inputClass != null) operation,
+  ];
   final model = ResponseModel(unknownVariants: options.unknownVariants);
   final rpcClass = dartName(options.rpcClass, upper: true);
   model.reserve('RpcCall', 'RPC helpers');
   model.reserve(rpcClass, 'RPC helpers');
-  final hasOptionalArguments = _callable(contract, options).any(
+  final hasOptionalArguments = callableRpcs(contract, options).any(
     (rpc) => (rpc['parameters'] as List).cast<Json>().any(
       (parameter) => parameter['required'] != true,
     ),
   );
-  if (hasOptionalArguments) model.reserve('RpcArgument', 'RPC helpers');
+  if (hasOptionalArguments || typed.isNotEmpty) {
+    model.reserve('RpcArgument', 'RPC helpers');
+  }
+  final inputClasses = {
+    for (final config in dispatchers.values)
+      if (config.inputClass case final name?)
+        config.rpc: dartName(name, upper: true),
+  };
+  for (final name in inputClasses.values) {
+    model.reserve(name, 'action inputs');
+  }
+  final errors = options.errors == null
+      ? const <String, int>{}
+      : readErrors(contract, options);
+  final errorEnum = options.errors == null
+      ? null
+      : dartName(options.errors!.enumName, upper: true);
+  if (errorEnum != null) model.reserve(errorEnum, 'errors');
+  readTraits(contract, options);
+  final nodeClass = nested?.nodeClass == null
+      ? null
+      : dartName(nested!.nodeClass!, upper: true);
+  if (nodeClass != null) {
+    model.reserve(nodeClass, 'nested nodes');
+    model.reserve('${nodeClass}Unknown', 'nested nodes');
+  }
   model.planNames({
     for (final entry in schemas.entries)
       if (!options.validateOnly.contains(entry.key)) entry.key: entry.value,
+    for (final operation in typed) operation.inputName: ?operation.inputSchema,
   }, _argumentEnums(contract, options));
   final rpcs = _readRpcs(contract, options, model);
 
@@ -54,10 +86,11 @@ String generateDartContract(Json contract, ContractOptions options) {
         (type == null && !validated) ||
         (parts.length > 1 &&
             (parts.length != 2 ||
-                parts.first != dispatcher?.rpc ||
-                !(contract['actions'] as Json? ?? const {}).containsKey(
-                  parts.last,
-                )))) {
+                !dispatchers.containsKey(parts.first) ||
+                !dispatcherActions(
+                  contract,
+                  dispatchers[parts.first]!,
+                ).containsKey(parts.last)))) {
       throw FormatException(
         'Response declaration does not match the API: ${entry.key}',
       );
@@ -93,7 +126,11 @@ String generateDartContract(Json contract, ContractOptions options) {
   }
   for (final entry
       in ((contract['enforcedResponses'] as Json?) ?? const {}).entries) {
-    final declared = schemas[responses['${dispatcher?.rpc}.${entry.key}']];
+    final declared = [
+      for (final rpc in dispatchers.keys)
+        if (schemas[responses['$rpc.${entry.key}']] case final Json schema)
+          schema,
+    ].firstOrNull;
     if (declared is! Json ||
         encodeSnapshot(declared) != encodeSnapshot(entry.value as Json)) {
       throw FormatException(
@@ -106,9 +143,67 @@ String generateDartContract(Json contract, ContractOptions options) {
       throw FormatException('Screen node ${entry.key} has no matching schema');
     }
   }
+  if (nodeClass != null) {
+    final variants = {
+      for (final entry in nodes.entries)
+        if (model.roots[entry.value] case final type?) entry.key: type.name,
+    };
+    for (final variant in variants.values) {
+      (model.unions[variant] ??= []).add(nodeClass);
+    }
+    model.declarations.add(
+      UnionDef(nodeClass, 'type', variants, '${nodeClass}Unknown'),
+    );
+  }
+  for (final MapEntry(key: rpc, value: name) in inputClasses.entries) {
+    model.planInputEnums(name, [
+      for (final operation in typed)
+        if (operation.rpc == rpc) ?operation.inputSchema,
+    ]);
+  }
+  final inputs = <String, Operation>{};
+  for (final operation in typed) {
+    if (operation.inputSchema case final schema?) {
+      final type = model.readInput(operation.inputName, schema).type;
+      if (type != null) inputs[type.name] = operation;
+    }
+  }
+  for (final rpc in inputClasses.keys) {
+    final dispatcher = dispatchers[rpc]!;
+    for (final field in rpcs[rpc]!.fields) {
+      if (field.required &&
+          field.key != dispatcher.key &&
+          field.key != dispatcher.input) {
+        throw FormatException(
+          'Dispatcher $rpc also needs the argument ${field.key}',
+        );
+      }
+    }
+  }
+  final needsArgument =
+      hasOptionalArguments ||
+      model.declarations.whereType<TypeDef>().any(
+        (type) =>
+            type.input && type.fields.any((field) => field.tracksPresence),
+      );
 
   final out = StringBuffer(
-    '''// Generated by ${options.generatorPath}. Do not edit.
+    options.typedCalls
+        ? '''// Generated by ${options.generatorPath}. Do not edit.
+
+/// A call and the type of its response.
+final class RpcCall<T> {
+  const RpcCall(this.name, this.body, this._decode);
+
+  final String name;
+  final Map<String, dynamic> body;
+  final T Function(Object? json) _decode;
+
+  T decode(Object? json) => _decode(json);
+}
+
+'''
+        : '''// Generated by ${options.generatorPath}. Do not edit.
 
 final class RpcCall {
   const RpcCall(this.name, this.body);
@@ -119,7 +214,19 @@ final class RpcCall {
 
 ''',
   );
-  if (hasOptionalArguments) {
+  // The declared response of an operation, or what is known without one.
+  ValueType response(String id, String rpc) {
+    if (rpcs[rpc]!.mediaType != null) return _anything;
+    return model.roots[responses[id] ?? responses[rpc]] ??
+        (options.objectForUndeclaredResponse ? _object : _anything);
+  }
+
+  String callType(String id, String rpc) =>
+      options.typedCalls ? 'RpcCall<${response(id, rpc).dartType}>' : 'RpcCall';
+  String decoder(String id, String rpc) => options.typedCalls
+      ? ', (json) => ${_decode(response(id, rpc), 'json', '$id response')}'
+      : '';
+  if (needsArgument) {
     out.writeln('''
 /// A supplied argument, including an explicit SQL NULL.
 final class RpcArgument<T> {
@@ -134,11 +241,15 @@ final class RpcArgument<T> {
     final wire = dartLiteral(rpc.wireName);
     if (rpc.fields.isEmpty) {
       out.writeln(
-        '  static RpcCall ${rpc.name}() => const RpcCall($wire, {});\n',
+        options.typedCalls
+            ? '  static ${callType(rpc.wireName, rpc.wireName)} ${rpc.name}() => RpcCall($wire, const {}${decoder(rpc.wireName, rpc.wireName)});\n'
+            : '  static RpcCall ${rpc.name}() => const RpcCall($wire, {});\n',
       );
       continue;
     }
-    out.writeln('  static RpcCall ${rpc.name}({');
+    out.writeln(
+      '  static ${callType(rpc.wireName, rpc.wireName)} ${rpc.name}({',
+    );
     for (final field in rpc.fields) {
       final type = field.required
           ? 'required ${field.dartType}'
@@ -153,11 +264,34 @@ final class RpcArgument<T> {
           : _encode(field.type.asNullable(), '${field.name}.value');
       out.writeln('    $guard${dartLiteral(field.key)}: $value,');
     }
-    out.writeln('  });\n');
+    out.writeln('  }${decoder(rpc.wireName, rpc.wireName)});\n');
   }
   out.writeln('}');
+  if (errorEnum != null) {
+    _writeErrors(out, errorEnum, errors, options.errors!.field);
+  }
+  for (final entry in inputClasses.entries) {
+    out.writeln('''
+
+/// An action of `${entry.key}`.
+sealed class ${entry.value} {
+  String get action;
+  ${options.typedCalls ? 'RpcCall<Object?>' : 'RpcCall'} get call;
+  Map<String, dynamic> toJson();
+}''');
+  }
   for (final definition in model.declarations) {
     switch (definition) {
+      case final TypeDef object when object.input:
+        final operation = inputs[object.name];
+        _writeInput(
+          out,
+          object,
+          operation,
+          inputClasses[operation?.rpc],
+          operation == null ? '' : callType(operation.id, operation.rpc),
+          operation == null ? '' : decoder(operation.id, operation.rpc),
+        );
       case final TypeDef object:
         _writeObject(out, object, model.unions[object.name] ?? const []);
       case final UnionDef union:
@@ -166,8 +300,13 @@ final class RpcArgument<T> {
         _writeEnum(out, enumeration);
     }
   }
-  final helperNames = <String>{
-    if (dispatcher != null) dartName(dispatcher.decoder),
+  final decoders = {
+    for (final config in dispatchers.values)
+      if (config.decoder case final name?) config.rpc: dartName(name),
+  };
+  final helperNames = {
+    ...decoders.values,
+    if (nodeClass != null) 'decode${nodeClass}s',
   };
   for (final root in model.roots.entries) {
     final type = root.value;
@@ -180,14 +319,14 @@ final class RpcArgument<T> {
       '\n${type.dartType} $name(Object? json) => ${_decode(type, 'json', root.key)};',
     );
   }
-  if (dispatcher != null) {
-    final decoder = dartName(dispatcher.decoder);
+  if (nodeClass != null) _writeNodes(out, nodeClass, nested!);
+  for (final MapEntry(key: rpc, value: decoder) in decoders.entries) {
     out.writeln('''
 Map<String, dynamic> $decoder(
   String action,
   Map<String, dynamic> json,
 ) => switch (action) {''');
-    final prefix = '${dispatcher.rpc}.';
+    final prefix = '$rpc.';
     for (final entry in responses.entries) {
       if (entry.key.startsWith(prefix) &&
           model.roots.containsKey(entry.value)) {
@@ -200,7 +339,9 @@ Map<String, dynamic> $decoder(
   }
   if (model.roots.values.any((type) => type.decodesInteger) ||
       model.declarations.whereType<TypeDef>().any(
-        (type) => type.fields.any((field) => field.type.decodesInteger),
+        (type) =>
+            !type.input &&
+            type.fields.any((field) => field.type.decodesInteger),
       )) {
     out.writeln('''
 
@@ -225,13 +366,8 @@ T _jsonValue<T>(Object? value, String field) {
   return out.toString();
 }
 
-Iterable<Json> _callable(Json contract, ContractOptions options) =>
-    (contract['rpcs'] as Json).values.cast<Json>().where(
-      (rpc) => rpc['effectiveExecute'][options.callerRole] == true,
-    );
-
 Iterable<Json> _argumentEnums(Json contract, ContractOptions options) => [
-  for (final rpc in _callable(contract, options))
+  for (final rpc in callableRpcs(contract, options))
     for (final parameter in (rpc['parameters'] as List).cast<Json>())
       if (parameter['enum'] case final Json type) type,
 ];
@@ -248,7 +384,7 @@ Map<String, RpcDef> _readRpcs(
     'toString',
     'noSuchMethod',
   };
-  for (final rpc in _callable(contract, options)) {
+  for (final rpc in callableRpcs(contract, options)) {
     final wire = rpc['name'] as String;
     if (rpcs.containsKey(wire) ||
         rpc['kind'] != 'f' ||
@@ -288,6 +424,155 @@ Map<String, RpcDef> _readRpcs(
   }
   return rpcs;
 }
+
+/// The caller builds an input, so its constructor is public and it has no decoder.
+void _writeInput(
+  StringBuffer out,
+  TypeDef type,
+  Operation? operation,
+  String? interface,
+  String callType,
+  String decoder,
+) {
+  final name = type.name;
+  final fields = [
+    for (final field in type.fields)
+      if (field.constant == null) field,
+  ];
+  String declared(FieldDef field) => field.tracksPresence
+      ? 'RpcArgument<${_present(field.type).dartType}>?'
+      : field.dartType;
+  final override = operation == null ? '' : '  @override\n';
+  out.writeln(
+    '\nfinal class $name${operation == null ? '' : ' implements $interface'} {',
+  );
+  if (fields.isEmpty) {
+    out.writeln('  const $name();\n');
+  } else {
+    out.writeln('  const $name({');
+    for (final field in fields) {
+      out.writeln(
+        '    ${field.required ? 'required ' : ''}this.${field.name},',
+      );
+    }
+    out.writeln('  });\n');
+    for (final field in fields) {
+      out.writeln('  final ${declared(field)} ${field.name};');
+    }
+    out.writeln();
+  }
+  if (operation != null) {
+    final dispatcher = operation.dispatcher!;
+    out.writeln('''
+  @override
+  String get action => ${dartLiteral(operation.action!)};
+
+  @override
+  $callType get call => RpcCall(${dartLiteral(operation.rpc)}, {
+    ${dartLiteral(dispatcher.key)}: action,
+    ${dartLiteral(dispatcher.input)}: toJson(),
+  }$decoder);
+''');
+  }
+  if (type.fields.isEmpty) {
+    out.writeln('$override  Map<String, dynamic> toJson() => {};\n}');
+    return;
+  }
+  out.writeln('$override  Map<String, dynamic> toJson() => {');
+  for (final field in type.fields) {
+    final key = dartLiteral(field.key);
+    final constant = field.constant;
+    if (constant != null) {
+      out.writeln(
+        '    $key: ${constant is String ? dartLiteral(constant) : constant},',
+      );
+      continue;
+    }
+    final value = field.tracksPresence
+        ? _encode(_present(field.type).asNullable(), '${field.name}!.value')
+        : _encode(field.type, field.name, optional: !field.required);
+    final guard = field.required ? '' : 'if (${field.name} != null) ';
+    out.writeln('    $guard$key: $value,');
+  }
+  out.writeln('  };\n}');
+}
+
+const _anything = ValueType(ValueKind.any, 'Object', nullable: true);
+const _object = ValueType(ValueKind.object, 'Map<String, dynamic>');
+
+void _writeErrors(
+  StringBuffer out,
+  String name,
+  Map<String, int> errors,
+  String field,
+) {
+  final used = {
+    'hashCode', 'runtimeType', 'toString', 'noSuchMethod', //
+    'name', 'index', 'values', 'status', 'wireValue', 'fromBody',
+  };
+  final members = {
+    for (final error in errors.keys) error: uniqueName(dartName(error), used),
+  };
+  out.writeln('''
+
+/// The declared errors, which stay the same when their message changes.
+enum $name {''');
+  out.writeln(
+    '${[for (final entry in members.entries) '  ${entry.value}(${dartLiteral(entry.key)}, ${errors[entry.key]})'].join(',\n')};',
+  );
+  out.writeln('''
+
+  const $name(this.wireValue, this.status);
+
+  final String wireValue;
+  final int status;
+
+  /// The error in the body of a failed call, or null for one this client does not know.
+  static $name? fromBody(Object? body) {
+    final error = body is Map ? body[${dartLiteral(field)}] : null;
+    for (final value in values) {
+      if (value.wireValue == error) return value;
+    }
+    return null;
+  }
+}''');
+}
+
+void _writeNodes(StringBuffer out, String name, NestedNodesOptions options) {
+  out.writeln('''
+
+/// Every node of a response, also those inside other nodes.
+List<$name> decode${name}s(Map<String, dynamic> json) {
+  const recurse = <String, List<String>>{
+${[for (final entry in options.recurse.entries) '    ${dartLiteral(entry.key)}: [${entry.value.map(dartLiteral).join(', ')}],\n'].join()}  };
+  final nodes = <$name>[];
+  void visit(Object? value, List<String> path) {
+    if (value is List) {
+      for (final item in value) {
+        visit(item, path);
+      }
+    } else if (value is Map<String, dynamic>) {
+      if (path.isNotEmpty) {
+        return visit(value[path.first.replaceAll('[]', '')], path.sublist(1));
+      }
+      nodes.add($name.fromJson(value));
+      for (final field in recurse[value['type']] ?? const <String>[]) {
+        visit(value, field.split('.'));
+      }
+    }
+  }
+
+  visit(json[${dartLiteral(options.list)}], const []);
+  return nodes;
+}''');
+}
+
+ValueType _present(ValueType type) => ValueType(
+  type.kind,
+  type.name,
+  items: type.items,
+  enumValues: type.enumValues,
+);
 
 void _writeEnum(StringBuffer out, ValueType type) {
   final values = type.enumValues!;

@@ -15,6 +15,9 @@ class ContractTransport extends http.BaseClient {
   final List<String> _rpcPath;
   final _violations = <FormatException>[];
 
+  /// The declared responses and errors this transport has seen.
+  final exercised = <String>{};
+
   /// Every violation so far, including those the client caught.
   List<FormatException> get violations => List.unmodifiable(_violations);
 
@@ -53,6 +56,17 @@ class ContractTransport extends http.BaseClient {
         : jsonDecode(utf8.decode(request.bodyBytes));
     _contract.validateRequest(rpc, body);
     final response = await _inner.send(request);
+    if (response.statusCode >= 400 && response.statusCode < 500) {
+      final bytes = await response.stream.toBytes();
+      final error = _contract.validateError(
+        rpc,
+        body,
+        response.statusCode,
+        _jsonOrNull(bytes),
+      );
+      if (error != null) exercised.add(error);
+      return _copy(response, request, bytes);
+    }
     if (response.statusCode < 200 ||
         response.statusCode >= 300 ||
         !_contract.returnsJson(rpc)) {
@@ -60,22 +74,38 @@ class ContractTransport extends http.BaseClient {
     }
 
     final bytes = await response.stream.toBytes();
-    _contract.validateResponse(
+    final declaration = _contract.validateResponse(
       rpc,
       body as Map<String, dynamic>,
       bytes.isEmpty ? null : jsonDecode(utf8.decode(bytes)),
     );
-    return http.StreamedResponse(
-      Stream.value(bytes),
-      response.statusCode,
-      contentLength: response.contentLength,
-      headers: response.headers,
-      request: response.request,
-      isRedirect: response.isRedirect,
-      persistentConnection: response.persistentConnection,
-      reasonPhrase: response.reasonPhrase,
-    );
+    if (declaration != null) exercised.add(declaration);
+    return _copy(response, request, bytes);
   }
+
+  /// A proxy may refuse a call with a body that is not JSON.
+  static Object? _jsonOrNull(List<int> bytes) {
+    try {
+      return jsonDecode(utf8.decode(bytes));
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static http.StreamedResponse _copy(
+    http.StreamedResponse response,
+    http.BaseRequest request,
+    List<int> bytes,
+  ) => http.StreamedResponse(
+    Stream.value(bytes),
+    response.statusCode,
+    contentLength: response.contentLength,
+    headers: response.headers,
+    request: response.request,
+    isRedirect: response.isRedirect,
+    persistentConnection: response.persistentConnection,
+    reasonPhrase: response.reasonPhrase,
+  );
 
   @override
   void close() => _inner.close();

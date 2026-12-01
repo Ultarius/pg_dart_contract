@@ -33,14 +33,15 @@ Map<String, dynamic> contract(Map<String, dynamic> schema) => mergeSnapshot([
 ]);
 
 /// Compiles and runs generated Dart together with [program].
-Future<void> runGenerated(
+Future<String> runGenerated(
   Map<String, dynamic> snapshot,
   String program, [
   ContractOptions generatorOptions = options,
 ]) => runDart('${generateDartContract(snapshot, generatorOptions)}\n$program');
 
-/// Runs [source] with the packages of this workspace, such as postgres.
-Future<void> runDart(String source) async {
+/// Runs [source] with the packages of this workspace, such as postgres, and returns what
+/// it prints.
+Future<String> runDart(String source) async {
   final directory = await Directory.systemTemp.createTemp(
     'dart-contract-test-',
   );
@@ -53,6 +54,7 @@ Future<void> runDart(String source) async {
     file.path,
   ]);
   expect(result.exitCode, 0, reason: '${result.stderr}${result.stdout}');
+  return result.stdout as String;
 }
 
 /// Fails when [source] does not pass the recommended lints without any remark.

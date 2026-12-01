@@ -1,0 +1,170 @@
+import 'operations.dart';
+import 'options.dart';
+
+/// What holds for an operation beyond the shape of its input and output. Traits state an
+/// intent, so people declare them, and behaviourChecks holds the database to them.
+final class Traits {
+  const Traits({this.roles, this.repeat, this.confirms});
+
+  /// The actors that may call it. Every other declared actor must be refused.
+  final Set<String>? roles;
+
+  /// What happens when the same call arrives twice.
+  final Repeat? repeat;
+
+  /// The preview its input confirms.
+  final Confirms? confirms;
+}
+
+final class Repeat {
+  const Repeat({
+    required this.safe,
+    this.refused = false,
+    this.error,
+    this.key,
+    this.conflict,
+  });
+
+  /// False records that repeating the call does its work again.
+  final bool safe;
+
+  /// Whether the second call is refused, rather than answered without doing anything.
+  final bool refused;
+
+  /// The declared error of the second call.
+  final String? error;
+
+  /// The input field that identifies the call. Using it for another input is refused.
+  final String? key;
+
+  /// The declared error for that.
+  final String? conflict;
+}
+
+final class Confirms {
+  const Confirms({required this.token, this.error});
+
+  /// The input field that names what the caller has seen.
+  final String token;
+
+  /// The declared error when that is no longer current.
+  final String? error;
+}
+
+/// The actors a project tests with, such as its roles and `anonymous`.
+List<String> readActors(Json contract) =>
+    ((contract['actors'] as List?) ?? const []).cast<String>();
+
+/// The declared traits of every operation, once they agree with the rest of the contract.
+Map<String, Traits> readTraits(Json contract, ContractOptions options) {
+  final actors = readActors(contract).toSet();
+  final section = (contract['traits'] as Json?) ?? const {};
+  final operations = {
+    for (final operation in readOperations(contract, options))
+      operation.id: operation,
+  };
+  for (final id in section.keys) {
+    if (!operations.containsKey(id)) {
+      throw FormatException('Traits are declared for an unknown operation $id');
+    }
+  }
+  final traits = <String, Traits>{};
+  for (final operation in operations.values) {
+    final id = operation.id;
+    final own = operation.traits;
+    if (own != null && section.containsKey(id)) {
+      throw FormatException('The traits of $id are declared twice');
+    }
+    final declared = own ?? section[id];
+    if (declared == null) continue;
+    if (declared is! Json) throw FormatException('Unsupported traits of $id');
+    for (final name in declared.keys) {
+      if (!const {'roles', 'idempotent', 'confirms'}.contains(name)) {
+        throw FormatException('Unknown trait $name of $id');
+      }
+    }
+    traits[id] = Traits(
+      roles: _roles(declared['roles'], actors, id),
+      repeat: _repeat(declared['idempotent'], operation, contract),
+      confirms: _confirms(declared['confirms'], operation, contract),
+    );
+  }
+  return traits;
+}
+
+Set<String>? _roles(Object? declared, Set<String> actors, String id) {
+  if (declared == null) return null;
+  if (declared is! List || declared.isEmpty) {
+    throw FormatException('$id needs at least one role');
+  }
+  final roles = declared.cast<String>().toSet();
+  final unknown = roles.difference(actors);
+  if (unknown.isNotEmpty) {
+    throw FormatException('Unknown actor ${unknown.first} in $id');
+  }
+  return roles;
+}
+
+Repeat? _repeat(Object? declared, Operation operation, Json contract) {
+  switch (declared) {
+    case null:
+      return null;
+    case final bool safe:
+      return Repeat(safe: safe);
+    case final Json config:
+      _known(config, const {'replay', 'error', 'key', 'conflict'}, operation);
+      final replay = config['replay'] ?? 'accepted';
+      if (!const {'accepted', 'refused'}.contains(replay)) {
+        throw FormatException('Unknown replay $replay of ${operation.id}');
+      }
+      return Repeat(
+        safe: true,
+        refused: replay == 'refused',
+        error: _error(config['error'], operation, contract),
+        key: _field(config['key'], operation),
+        conflict: _error(config['conflict'], operation, contract),
+      );
+    default:
+      throw FormatException('Unsupported idempotent trait of ${operation.id}');
+  }
+}
+
+Confirms? _confirms(Object? declared, Operation operation, Json contract) {
+  if (declared == null) return null;
+  if (declared is! Json || declared['token'] == null) {
+    throw FormatException(
+      'The confirms trait of ${operation.id} needs a token',
+    );
+  }
+  _known(declared, const {'token', 'error'}, operation);
+  return Confirms(
+    token: _field(declared['token'], operation)!,
+    error: _error(declared['error'], operation, contract),
+  );
+}
+
+void _known(Json config, Set<String> names, Operation operation) {
+  for (final name in config.keys) {
+    if (!names.contains(name)) {
+      throw FormatException('Unknown setting $name in ${operation.id}');
+    }
+  }
+}
+
+String? _field(Object? name, Operation operation) {
+  if (name == null) return null;
+  final properties = operation.inputSchema?['properties'] as Json?;
+  if (operation.action != null && properties?.containsKey(name) != true) {
+    throw FormatException('${operation.id} has no input $name');
+  }
+  return name as String;
+}
+
+String? _error(Object? error, Operation operation, Json contract) {
+  if (error == null) return null;
+  if (!(operation.errors ?? const []).contains(error) &&
+      !commonErrors(contract).contains(error)) {
+    throw FormatException('${operation.id} does not declare the error $error');
+  }
+  return error as String;
+}

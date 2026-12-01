@@ -1,0 +1,160 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'model.dart';
+import 'operations.dart';
+import 'options.dart';
+import 'snapshot.dart';
+import 'traits.dart';
+
+/// What the contract does not declare, as `{operation: {aspect: why}}`. The aspects are
+/// `input` and `output`, `errors` for a project that declares its errors, and `traits` for
+/// one that names its actors.
+Map<String, Map<String, String>> contractGaps(
+  Json contract,
+  ContractOptions options,
+) {
+  final operations = readOperations(contract, options);
+  final rpcs = {
+    for (final rpc in callableRpcs(contract, options))
+      rpc['name'] as String: rpc,
+  };
+  final responses = (contract['responses'] as Json?) ?? const {};
+  final model = ResponseModel()
+    ..planNames({
+      for (final operation in operations)
+        if (operation.action != null)
+          operation.inputName: ?operation.inputSchema,
+    }, const []);
+  final gaps = <String, Map<String, String>>{};
+  final declared = readTraits(contract, options);
+  final hasActors = readActors(contract).isNotEmpty;
+  for (final operation in operations) {
+    final rpc = rpcs[operation.rpc]!;
+    final input = operation.action == null
+        ? _argumentGap(rpc)
+        : inputGap(operation, model);
+    final output =
+        rpc['mediaType'] != null ||
+            responses.containsKey(operation.id) ||
+            responses.containsKey(operation.rpc)
+        ? null
+        : 'No response is declared.';
+    final errors = options.errors == null || operation.errors != null
+        ? null
+        : 'No errors are declared.';
+    final traits = hasActors
+        ? _traitGap(
+            declared[operation.id],
+            writes: !const {'s', 'i'}.contains(rpc['volatility']),
+          )
+        : null;
+    if ([input, output, errors, traits].any((gap) => gap != null)) {
+      gaps[operation.id] = {
+        'input': ?input,
+        'output': ?output,
+        'errors': ?errors,
+        'traits': ?traits,
+      };
+    }
+  }
+  return gaps;
+}
+
+/// Why the input of an action has no Dart class, or only a loose one.
+String? inputGap(Operation operation, ResponseModel model) {
+  final schema = operation.inputSchema;
+  if (schema == null) return 'No input schema is published.';
+  return model.readInput(operation.inputName, schema).gap ??
+      (schema['additionalProperties'] == false
+          ? null
+          : 'The input accepts undeclared fields.');
+}
+
+String? _traitGap(Traits? traits, {required bool writes}) => [
+  if (traits?.roles == null) 'Nobody declared who may call it.',
+  if (writes && traits?.repeat == null)
+    'Nobody declared whether repeating it is safe.',
+].join(' ').nullIfEmpty;
+
+extension on String {
+  String? get nullIfEmpty => isEmpty ? null : this;
+}
+
+String? _argumentGap(Json rpc) {
+  final untyped = [
+    for (final parameter in (rpc['parameters'] as List).cast<Json>())
+      if (const {
+        'json',
+        'jsonb',
+        'json[]',
+        'jsonb[]',
+      }.contains(parameter['type']))
+        parameter['name'],
+  ];
+  return untyped.isEmpty ? null : 'Untyped JSON in ${untyped.join(', ')}.';
+}
+
+/// Compares [gaps] with the gaps [file] allows. A new operation needs a declaration, or a
+/// line with a reason that somebody adds by hand. [update] only removes lines that are no
+/// longer needed. It records the gaps of an aspect once, when the project starts with it.
+Future<bool> syncCoverageFile(
+  File file,
+  Map<String, Map<String, String>> gaps, {
+  required bool update,
+  Set<String> aspects = const {'input', 'output'},
+}) async {
+  final saved = await file.exists()
+      ? jsonDecode(await file.readAsString()) as Json
+      : const <String, dynamic>{
+          'aspects': <String>[],
+          'gaps': <String, dynamic>{},
+        };
+  final started = (saved['aspects'] as List).cast<String>().toSet();
+  final fresh = aspects.difference(started);
+  final allowed = {
+    for (final entry in (saved['gaps'] as Json).entries)
+      entry.key: (entry.value as Json).cast<String, String>(),
+  };
+  if (fresh.isNotEmpty && !update) {
+    stderr.writeln('  ${file.path} does not cover ${fresh.join(', ')} yet.');
+    return false;
+  }
+  final kept = <String, Map<String, String>>{};
+  final missing = <String>[];
+  final unexplained = <String>[];
+  var listed = 0;
+  for (final entry in gaps.entries) {
+    for (final aspect in entry.value.entries) {
+      if (!aspects.contains(aspect.key)) continue;
+      final reason = fresh.contains(aspect.key)
+          ? aspect.value
+          : allowed[entry.key]?[aspect.key];
+      if (reason == null) {
+        missing.add('${entry.key} ${aspect.key}: ${aspect.value}');
+        continue;
+      }
+      if (reason.trim().isEmpty) unexplained.add('${entry.key} ${aspect.key}');
+      if (!fresh.contains(aspect.key)) listed++;
+      (kept[entry.key] ??= {})[aspect.key] = reason;
+    }
+  }
+  final stale =
+      allowed.values.fold(0, (total, aspects) => total + aspects.length) -
+      listed;
+  if (update && (stale > 0 || fresh.isNotEmpty)) {
+    await file.writeAsString(
+      encodeSnapshot({'aspects': aspects.toList()..sort(), 'gaps': kept}),
+    );
+    stdout.writeln('  Updated ${file.path}.');
+  } else if (stale > 0) {
+    stderr.writeln('  ${file.path} lists $stale gaps that are closed.');
+  }
+  for (final gap in missing) {
+    stderr.writeln('  Undeclared: $gap');
+  }
+  for (final gap in unexplained) {
+    stderr.writeln('  No reason is given for $gap in ${file.path}.');
+  }
+  return missing.isEmpty && unexplained.isEmpty && (stale == 0 || update);
+}

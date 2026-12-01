@@ -1,0 +1,28 @@
+Future<void> main(List<String> args) async {
+  final http = HttpClient();
+  Future<T> run<T>(RpcCall<T> call) async {
+    final request = await http.postUrl(Uri.parse('${args.single}/rpc/${call.name}'));
+    request.headers.contentType = ContentType.json;
+    request.write(jsonEncode(call.body));
+    final response = await request.close();
+    final body = await utf8.decoder.bind(response).join();
+    if (response.statusCode >= 300) throw StateError('${call.name}: $body');
+    return call.decode(body.isEmpty ? null : jsonDecode(body));
+  }
+
+  try {
+    final notes = await run(NotesRpc.listNotes());
+    final NoteCount counted = await run(NotesRpc.noteCount(open: true));
+    final int? omitted = await run(NotesRpc.optionalInteger());
+    final int? empty = await run(NotesRpc.optionalInteger(value: const RpcArgument<int>(null)));
+    final List<String> titles = await run(NotesRpc.noteTitles());
+    await run(NotesRpc.touchNotes());
+    if (notes.single.detail.rating != 4.5 || counted.counted != 9 || omitted != 9 || empty != null ||
+        titles.single != 'Demo note') {
+      throw StateError('A typed call decoded another value');
+    }
+    print('typed');
+  } finally {
+    http.close(force: true);
+  }
+}
