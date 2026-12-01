@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'operations.dart';
 import 'options.dart';
+import 'row_changes.dart';
 import 'scenarios.dart';
 import 'traits.dart';
 
@@ -110,7 +111,7 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
             switch (scenarios.example(operation.id)) {
               null => null,
               final fixture => BehaviourFixture(
-                () => world().input(operation.id),
+                () => world().input(fixture),
                 vary: fixture.vary == null
                     ? null
                     : (input) => {...input, ...fixture.vary!},
@@ -120,15 +121,14 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
   };
   return [
     for (final check in checks.values) ...check.all(),
-    for (final operation in operations.keys)
-      if (scenarios.example(operation) case final fixture?
-          when fixture.stored != null)
-        checks[operation]!.stored(fixture, world, ask),
+    for (final fixture in scenarios.fixtures.values)
+      if (fixture.stored != null)
+        checks[fixture.operation]!.stored(fixture, world, ask),
     for (final failure in scenarios.failures)
       checks[failure.operation]!.failure(
         failure,
         statuses[failure.error],
-        () => world().input(failure.operation, failure),
+        () => world().input(scenarios.example(failure.operation), failure),
       ),
   ];
 }
@@ -280,45 +280,44 @@ final class _Checks<A extends Object> {
     ScenarioFixture fixture,
     ScenarioWorld Function() newWorld,
     Future<Object?> Function(String sql) ask,
-  ) =>
-      BehaviourCheck('$id: it stores what it says, and nothing else', () async {
-        Future<int> count(String sql) async => int.parse('${await ask(sql)}');
-        final world = newWorld();
-        final input = await world.input(id);
-        final call = await _caller(_scenarioActor);
-        final tables = fixture.stored!.keys;
-        Future<Map<String, int>> sizes() async => {
-          for (final table in tables)
-            table: await count(storedRowsSql(table, const {})),
-        };
-        final before = await driver.state(id, input);
-        final sizesBefore = await sizes();
-        final result = await call(input);
-        _accepted(result, 'in its fixture');
-        final sizesAfter = await sizes();
-        final after = await driver.state(id, input);
-        if (before is Map && after is Map) {
-          for (final table in {...before.keys, ...after.keys}) {
-            if (jsonEncode(before[table]) != jsonEncode(after[table]) &&
-                !tables.contains(table)) {
-              _fail('changed $table, which its fixture does not say');
-            }
+  ) => BehaviourCheck(
+    '$id: ${fixture.name} changes the rows it says, and no others',
+    () async {
+      Future<Map<String, ({List<String> key, List<Json> rows})>> read() async =>
+          {
+            for (final table in fixture.stored!.keys)
+              table: readTableRows(await ask(tableRowsSql(table))),
+          };
+      final world = newWorld();
+      final input = await world.input(fixture);
+      final call = await _caller(_scenarioActor);
+      final before = await driver.state(id, input);
+      final rowsBefore = await read();
+      final result = await call(input);
+      _accepted(result, 'in its fixture');
+      final rowsAfter = await read();
+      final after = await driver.state(id, input);
+      if (before is Map && after is Map) {
+        for (final table in {...before.keys, ...after.keys}) {
+          if (jsonEncode(before[table]) != jsonEncode(after[table]) &&
+              !rowsBefore.containsKey(table)) {
+            _fail('changed $table, which its fixture does not say');
           }
         }
-        final rows = await world.stored(fixture, input, result.body);
-        for (final MapEntry(key: table, value: expected) in rows.entries) {
-          final added = sizesAfter[table]! - sizesBefore[table]!;
-          if (added != expected.length) {
-            _fail('added $added rows to $table instead of ${expected.length}');
-          }
-          for (final row in expected) {
-            final found = await count(storedRowsSql(table, row));
-            if (found != 1) {
-              _fail('stored $found rows in $table like ${jsonEncode(row)}');
-            }
-          }
+      }
+      final expected = await world.stored(fixture, input, result.body);
+      for (final MapEntry(key: table, value: rows) in expected.entries) {
+        final found = RowChanges.between(
+          rowsBefore[table]!.rows,
+          rowsAfter[table]!.rows,
+          rowsAfter[table]!.key,
+        );
+        if (found.differenceFrom(rows, table) case final difference?) {
+          _fail(difference);
         }
-      });
+      }
+    },
+  );
 
   BehaviourCheck _check(String name, Future<void> Function(Json input) run) =>
       BehaviourCheck('$id: $name', () async {

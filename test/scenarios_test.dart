@@ -177,38 +177,43 @@ class _Shelf implements BehaviourDriver<_Actor> {
     _Actor.clerk => 'clerk',
   };
 
+  List<_Json> _rows(String table) => switch (table) {
+    'shelf.boxes' => [
+      for (final entry in boxes.entries)
+        {
+          'id': entry.value,
+          'code': entry.key,
+          'route': '/boxes/${entry.value}',
+        },
+    ],
+    'shelf.items' => [
+      for (final entry in items.entries)
+        {
+          'id': entry.key,
+          'box': entry.value.split(' ').first,
+          'route': '/boxes/${entry.value.split(' ').first}',
+        },
+    ],
+    _ => throw StateError('unknown table $table'),
+  };
+
   /// Answers the queries of scenarios.
   Future<Object?> query(String sql) async {
+    if (RegExp("'(\\S+)'::regclass").firstMatch(sql) case final match?) {
+      return jsonEncode({
+        'key': ['id'],
+        'rows': _rows(match[1]!),
+      });
+    }
     final match = RegExp(
-      r"^select (count\(\*\)|.*->'(\w+)'.*) from (\S+) stored where .*E'(.*)'::jsonb$",
+      "->'(\\w+)'.* from (\\S+) stored where .*E'(.*)'::jsonb",
     ).firstMatch(sql)!;
-    final row = jsonDecode(match[4]!) as _Json;
-    final rows = switch (match[3]) {
-      'shelf.boxes' => [
-        for (final entry in boxes.entries)
-          {
-            'id': entry.value,
-            'code': entry.key,
-            'route': '/boxes/${entry.value}',
-          },
-      ],
-      'shelf.items' => [
-        for (final entry in items.entries)
-          {
-            'id': entry.key,
-            'box': entry.value.split(' ').first,
-            'route': '/boxes/${entry.value.split(' ').first}',
-          },
-      ],
-      _ => throw StateError('unknown table ${match[3]}'),
-    };
-    final found = rows.where(
-      (stored) => row.entries.every((e) => stored[e.key] == e.value),
-    );
-    final column = match[2];
-    return column == null
-        ? '${found.length}'
-        : jsonEncode([for (final row in found) row[column]]);
+    final row = jsonDecode(match[3]!) as _Json;
+    return jsonEncode([
+      for (final stored in _rows(match[2]!))
+        if (row.entries.every((e) => stored[e.key] == e.value))
+          stored[match[1]],
+    ]);
   }
 
   @override
@@ -318,7 +323,7 @@ void main() {
         'submit.put: it can answer same_box',
         'submit.put: it can answer gone#no_box',
         'submit.put: it can answer sign_in#nobody',
-        'submit.put: it stores what it says, and nothing else',
+        'submit.put: item changes the rows it says, and no others',
         'submit.put: its item_id cannot be used for something else',
       ]),
     );
@@ -389,13 +394,13 @@ void main() {
       ('nothing is full', 'submit.put: it can answer full', 'answered 200'),
       (
         'it also writes elsewhere',
-        'submit.put: it stores what it says, and nothing else',
+        'submit.put: item changes the rows it says, and no others',
         'changed shelf.notes, which its fixture does not say',
       ),
       (
         'a row is added twice',
-        'submit.put: it stores what it says, and nothing else',
-        'added 2 rows to shelf.items instead of 1',
+        'submit.put: item changes the rows it says, and no others',
+        'added 2 rows in shelf.items instead of 1',
       ),
     ]) {
       test(fault, () async {
@@ -406,14 +411,14 @@ void main() {
     }
 
     for (final (fault, message) in [
-      ('it stores another box', 'stored 0 rows in shelf.items like'),
-      ('it stores nothing', 'added 0 rows to shelf.items instead of 1'),
+      ('it stores another box', 'added no row in shelf.items like'),
+      ('it stores nothing', 'added 0 rows in shelf.items instead of 1'),
     ]) {
       test(fault, () async {
         expect(
           (await _run(
             _Shelf(fault),
-          ))['submit.put: it stores what it says, and nothing else'],
+          ))['submit.put: item changes the rows it says, and no others'],
           contains(message),
         );
       });
@@ -426,7 +431,7 @@ void main() {
         actors: _Actor.values,
         named: (actor) => actor.name,
         driver: _Shelf(),
-      ).firstWhere((check) => check.name.contains('stores'));
+      ).firstWhere((check) => check.name.contains('changes the rows'));
       await expectLater(
         check.run(),
         throwsA(
@@ -780,16 +785,167 @@ void main() {
     });
   });
 
-  test('rows are counted by their values, however they are written', () {
-    expect(
-      storedRowsSql('shelf.items', {'name': r"it's \ here"}),
-      r"select count(*) from shelf.items stored where to_jsonb(stored) @> E'{"
-      r'"name":"it'
-      r"''s \\\\ here"
-      r'"}'
-      "'::jsonb",
-    );
-    expect(() => storedRowsSql('items', const {}), throwsFormatException);
+  group('row changes', () {
+    RowChanges between(
+      List<_Json> before,
+      List<_Json> after, [
+      List<String> key = const ['id'],
+    ]) => RowChanges.between(before, after, key);
+    const customer = {'id': 1, 'kind': 'Customer'};
+    const supplier = {'id': 2, 'kind': 'Supplier'};
+
+    test('an older row does not stand in for a wrong new one', () {
+      final changes = between([customer], [customer, supplier]);
+      expect(changes.added, [supplier]);
+      expect(
+        changes.differenceFrom(
+          const RowChanges(
+            added: [
+              {'kind': 'Customer'},
+            ],
+          ),
+          'shop.parties',
+        ),
+        'added no row in shop.parties like {"kind":"Customer"}',
+      );
+      expect(
+        changes.differenceFrom(
+          const RowChanges(
+            added: [
+              {'kind': 'Supplier'},
+            ],
+          ),
+          'shop.parties',
+        ),
+        isNull,
+      );
+    });
+
+    test('tell a changed row from a new one by its key', () {
+      final changes = between(
+        [customer, supplier],
+        [
+          {'kind': 'Supplier', 'id': 1},
+          {'id': 3, 'kind': 'Customer'},
+        ],
+      );
+      expect(changes.changed, [
+        {'id': 1, 'kind': 'Supplier'},
+      ]);
+      expect(changes.added, [
+        {'id': 3, 'kind': 'Customer'},
+      ]);
+      expect(changes.removed, [supplier]);
+      expect(
+        changes.differenceFrom(
+          RowChanges.fromJson({
+            'changed': [
+              {'id': 1},
+            ],
+            'added': [
+              {'kind': 'Customer'},
+            ],
+          }, 'Fixture'),
+          'shop.parties',
+        ),
+        'removed 1 rows in shop.parties instead of 0',
+      );
+    });
+
+    test('without a key, compare whole rows as often as they are there', () {
+      const note = {'text': 'a'};
+      expect(between([note], [note, note], []).added, [note]);
+      expect(between([note, note], [note], []).removed, [note]);
+      final changed = between(
+        [note],
+        [
+          {'text': 'b'},
+        ],
+        [],
+      );
+      expect((changed.added.length, changed.removed.length), (1, 1));
+    });
+
+    test('give each wanted row a found one of its own', () {
+      final changes = between([], [
+        {'id': 1, 'a': 1, 'b': 1},
+        {'id': 2, 'a': 1, 'b': 2},
+      ]);
+      String? difference(List<_Json> added) =>
+          changes.differenceFrom(RowChanges(added: added), 't.t');
+      expect(
+        difference([
+          {'a': 1},
+          {'b': 1},
+        ]),
+        isNull,
+      );
+      expect(
+        difference([
+          {'b': 1},
+          {'b': 1},
+        ]),
+        isNotNull,
+      );
+    });
+
+    test('are unchanged when a row reads the same in another order', () {
+      final changes = between(
+        [
+          {
+            'id': 1,
+            'data': {
+              'a': [1, 2],
+              'b': null,
+            },
+          },
+        ],
+        [
+          {
+            'data': {
+              'b': null,
+              'a': [1, 2],
+            },
+            'id': 1,
+          },
+        ],
+      );
+      expect(changes.byKind.values.expand((rows) => rows), isEmpty);
+    });
+
+    test('refuse other shapes', () {
+      for (final json in [
+        {'moved': <Object>[]},
+        {'added': 1},
+        [1],
+      ]) {
+        expect(
+          () => RowChanges.fromJson(json, 'Fixture'),
+          throwsFormatException,
+        );
+      }
+    });
+  });
+
+  test('each fixture that says what it changes gets a check', () async {
+    final contract = _contract((contract) {
+      ((contract['scenarios'] as _Json)['fixtures'] as _Json)['another_box'] = {
+        'operation': 'submit.add_box',
+        'input': {
+          'code': {r'$unique': 'C'},
+        },
+        'stored': {
+          'shelf.boxes': [
+            {'code': 'wrong'},
+          ],
+        },
+      };
+    });
+    final failures = await _run(_Shelf(), contract);
+    expect(failures, {
+      'submit.add_box: another_box changes the rows it says, and no others':
+          'submit.add_box added no row in shelf.boxes like {"code":"wrong"}.',
+    });
   });
 
   test('actors and role schemas follow from the database', () {

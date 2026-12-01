@@ -81,22 +81,26 @@ String roleSnapshotSql(RoleSource source) {
       'jsonb_agg(role order by role)) from ($roles) roles;\n';
 }
 
+const _value = "'(?:[^']|'')*'::[A-Za-z0-9_ .\"]+";
+// A varchar array is cast as a whole, and after a restore by item.
+const _item = '(?:$_value|[(]$_value[)]::text)';
+const _items = 'ARRAY[[]$_item(?:, $_item)*[]]';
+
+/// What follows the column in a CHECK constraint that lists its values.
+const listedValues =
+    ' = (?:$_item|ANY [(](?:$_items|[(]$_items[)]::text[[][]])[)])[)][)]\$';
+
 /// Reads a constraint only when its whole definition lists values, so not with NOT VALID
 /// or NOT ENFORCED either. The type of the column decides how PostgreSQL writes it, and
 /// one that does not compare by its exact text, such as char or citext, is not read.
 String _checkedRoles(String relation, String column) {
-  const value = "'(?:[^']|'')*'::[A-Za-z0-9_ .\"]+";
-  // A varchar array is cast as a whole, and after a restore by item.
-  const item = '(?:$value|[(]$value[)]::text)';
-  const items = 'ARRAY[[]$item(?:, $item)*[]]';
-  const list =
-      ' = (?:$item|ANY [(](?:$items|[(]$items[)]::text[[][]])[)])[)][)]\$';
+  const list = listedValues;
   return '''
 with checks as (
   select c.oid, pg_get_constraintdef(c.oid) as definition, '^CHECK [(][(]' || case
     when t.typtype = 'e' or t.oid = 'text'::regtype then quote_ident(a.attname)
     when t.oid = 'varchar'::regtype then '[(]' || quote_ident(a.attname) || '[)]::text'
-  end || ${_literal(list)} as listed, coalesce(l.collisdeterministic, true) as exact
+  end || ${sqlLiteral(list)} as listed, coalesce(l.collisdeterministic, true) as exact
   from pg_constraint c
   join pg_attribute a on a.attrelid = c.conrelid and c.conkey = array[a.attnum]
   join pg_type t on t.oid = a.atttypid
@@ -105,8 +109,8 @@ with checks as (
 ), unread as (
   select definition from checks where not (exact and coalesce(definition ~ listed, false))
 ), roles as (
-  select replace(found[1], ${_literal("''")}, ${_literal("'")}) as role
-  from checks, regexp_matches(definition, ${_literal("'((?:[^']|'')*)'::")}, 'g') found
+  select replace(found[1], ${sqlLiteral("''")}, ${sqlLiteral("'")}) as role
+  from checks, regexp_matches(definition, ${sqlLiteral("'((?:[^']|'')*)'::")}, 'g') found
   group by 1 having count(distinct oid) = (select count(*) from checks)
 )
 select jsonb_build_object('databaseRoles', case
@@ -116,7 +120,7 @@ select jsonb_build_object('databaseRoles', case
 ''';
 }
 
-String _literal(String value) => "'${value.replaceAll("'", "''")}'";
+String sqlLiteral(String value) => "'${value.replaceAll("'", "''")}'";
 
 /// Reads the declared errors and their HTTP status from a table or view.
 String errorSnapshotSql(

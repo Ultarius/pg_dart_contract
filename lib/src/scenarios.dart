@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'operations.dart';
 import 'options.dart';
+import 'row_changes.dart';
 import 'traits.dart';
 
 /// A call that succeeds, which others can build on.
@@ -26,8 +27,9 @@ final class ScenarioFixture {
   /// Other values for the same key, for an idempotent operation with a key.
   final Json? vary;
 
-  /// The rows it adds, by table, or null when nobody said. Other tables stay as they are.
-  final Map<String, List<Json>>? stored;
+  /// What it adds, changes and removes, by table, or null when nobody said. Other tables
+  /// stay as they are.
+  final Map<String, RowChanges>? stored;
 }
 
 /// How to make an operation answer with a declared error.
@@ -105,7 +107,10 @@ Scenarios readScenarios(Json contract, ContractOptions options) {
       ((config['outputs'] as Json?) ?? const {}).cast<String, Json>(),
       config['vary'] as Json?,
       (config['stored'] as Json?)?.map(
-        (table, rows) => MapEntry(table, (rows as List).cast<Json>()),
+        (table, rows) => MapEntry(
+          table,
+          RowChanges.fromJson(rows, 'Fixture $name for $table'),
+        ),
       ),
     );
   }
@@ -154,12 +159,12 @@ Scenarios readScenarios(Json contract, ContractOptions options) {
       throw FormatException('$user varies its input with a template');
     }
     for (final MapEntry(key: table, value: rows)
-        in (fixture.stored ?? const <String, List<Json>>{}).entries) {
-      if (!_table.hasMatch(table)) {
+        in (fixture.stored ?? const <String, RowChanges>{}).entries) {
+      if (!tableName.hasMatch(table)) {
         throw FormatException('$user stores in an unsupported table $table');
       }
       _checkTemplate(
-        rows,
+        rows.byKind.values.toList(),
         fixtures,
         user,
         allowed: const {..._functions, r'$input', r'$output'},
@@ -174,7 +179,7 @@ Scenarios readScenarios(Json contract, ContractOptions options) {
             'column': final String column,
           }
           when output.length == 3 &&
-              _table.hasMatch(table) &&
+              tableName.hasMatch(table) &&
               _column.hasMatch(column)) {
         _checkTemplate(
           where,
@@ -220,7 +225,6 @@ ScenarioFixture _fixture(
 }
 
 const _functions = {r'$ref', r'$unique', r'$uuid'};
-final _table = RegExp(r'^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$');
 final _column = RegExp(r'^[a-z_][a-z0-9_]*$');
 final _failureId = RegExp(r'^([^!#]+)!([^!#]+)(?:#\w+)?$');
 
@@ -234,14 +238,6 @@ final _failureId = RegExp(r'^([^!#]+)!([^!#]+)(?:#\w+)?$');
 String _hasValues(Json row) {
   final json = jsonEncode(row).replaceAll(r'\', r'\\').replaceAll("'", "''");
   return "to_jsonb(stored) @> E'$json'::jsonb";
-}
-
-/// Counts the rows of [table] that have the values of [row].
-String storedRowsSql(String table, Json row) {
-  if (!_table.hasMatch(table)) {
-    throw FormatException('Unsupported table $table');
-  }
-  return 'select count(*) from $table stored where ${_hasValues(row)}';
 }
 
 void _checkTemplate(
@@ -344,9 +340,11 @@ final class ScenarioWorld {
   static var _next = 0;
   static final _start = DateTime.now().microsecondsSinceEpoch;
 
-  /// The input of the fixture of [operation], which is not called itself.
-  Future<Json> input(String operation, [ScenarioFailure? failure]) async {
-    final fixture = _scenarios.example(operation);
+  /// The input of [fixture], which is not called itself, or of a [failure] of it.
+  Future<Json> input(
+    ScenarioFixture? fixture, [
+    ScenarioFailure? failure,
+  ]) async {
     for (final name in failure?.after ?? const <String>[]) {
       await _record(name);
     }
@@ -355,17 +353,24 @@ final class ScenarioWorld {
     return await _resolve(template, '') as Json;
   }
 
-  /// The rows that calling [fixture] with [input] has to add, once it gave [answer].
-  Future<Map<String, List<Json>>> stored(
+  /// The rows that calling [fixture] with [input] has to change, once it gave [answer].
+  Future<Map<String, RowChanges>> stored(
     ScenarioFixture fixture,
     Json input,
     Object? answer,
   ) async {
     final own = _Record(fixture, '', input, answer);
+    Future<List<Json>> resolved(List<Json> rows) async => [
+      for (final row in rows) await _resolve(row, '', own) as Json,
+    ];
     return {
       for (final MapEntry(key: table, value: rows)
-          in (fixture.stored ?? const <String, List<Json>>{}).entries)
-        table: [for (final row in rows) await _resolve(row, '', own) as Json],
+          in (fixture.stored ?? const <String, RowChanges>{}).entries)
+        table: RowChanges(
+          added: await resolved(rows.added),
+          changed: await resolved(rows.changed),
+          removed: await resolved(rows.removed),
+        ),
     };
   }
 

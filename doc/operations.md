@@ -92,7 +92,7 @@ scenarioSnapshotSql(fixtures: 'fixtures', failures: 'failures');
 ```
 
 - **A fixture** is a call that succeeds. `behaviourChecks` uses it for the traits of its operation, with `vary` for other values under the same key. Of several, it takes the first by name.
-- **`stored`** gives the rows that the call adds, by table, and `{}` says that it adds none. Its check counts them through `query`, and expects no others in those tables. No other table may change when `state` is a map by table, such as of `stateSnapshotSql`.
+- **`stored`** gives the rows that the call adds, by table, and `{}` says that it changes nothing. `{"changed": [...], "removed": [...], "added": [...]}` tells them apart by primary key. Each fixture with `stored` gets a check of its own, which reads those tables before and after the call through `query` and expects exactly these rows. No other table may change when `state` is a map by table, such as of `stateSnapshotSql`.
 - **A failure** gives the values that differ from that fixture, and `{"$omit": true}` leaves one out. `name` keeps several ways apart, and `actor` is who calls it when that is not the one that may. Its check expects the error and its status, and that nothing changed.
 - **`{"$ref": "lot.id"}`** calls the fixture `lot` first. `lot.input.code` is what it was called with. `lot#other.id` makes a second one, with records of its own. `after` names fixtures that only have to exist.
 - **`outputs`** read the `column` of the one row of `table` that has the values of `where`. A test view can serve as the table.

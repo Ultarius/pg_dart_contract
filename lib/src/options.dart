@@ -19,6 +19,7 @@ final class ContractOptions {
     this.strictNumbers = false,
     this.typedCalls = false,
     this.callImport,
+    this.tablesClass = 'TestTables',
     this.errors,
     this.actorEnum,
   });
@@ -65,6 +66,7 @@ final class ContractOptions {
     strictNumbers: json['strictNumbers'] == true,
     typedCalls: json['typedCalls'] == true,
     callImport: json['callImport'] as String?,
+    tablesClass: json['tablesClass'] as String? ?? 'TestTables',
     errors: switch (json['errors']) {
       final Json config => ErrorOptions(
         enumName: config['enumName'] as String,
@@ -127,6 +129,9 @@ final class ContractOptions {
   /// The library that declares `RpcCall<T>`, for [typedCalls] of several contracts that one
   /// client sends. [rpcCallSource] is that class, which needs no package.
   final String? callImport;
+
+  /// The class of the reads that generateDartTables makes.
+  final String tablesClass;
 
   /// Generates an enum of the actors the traits name.
   final String? actorEnum;

@@ -94,11 +94,13 @@ String? _scenarioGap(Operation operation, Traits? traits, Scenarios scenarios) {
   final missing = {...?operation.errors}.difference(reached).toList()..sort();
   return [
     if (traits != null)
-      switch (scenarios.example(operation.id)) {
-        null => 'No fixture calls it.',
-        ScenarioFixture(stored: null) => 'Nothing says what it stores.',
-        _ => '',
-      },
+      if (scenarios.example(operation.id) == null)
+        'No fixture calls it.'
+      else if (!scenarios.fixtures.values.any(
+        (fixture) =>
+            fixture.operation == operation.id && fixture.stored != null,
+      ))
+        'Nothing says what it stores.',
     if (missing.isNotEmpty) 'Nothing causes ${missing.join(', ')}.',
   ].where((gap) => gap.isNotEmpty).join(' ').nullIfEmpty;
 }
