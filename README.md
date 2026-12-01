@@ -105,7 +105,7 @@ Pass the baseline options as a fourth file when they differ. The checker looks f
 
 ### Test views
 
-`generateDartTestReads` is a single-row helper for `package:postgres`. It supports text and UUID strings, integers, bigints, and booleans. Cast values to text in a test view when a stable textual representation is useful, such as an exact decimal. Use direct SQL for multi-row queries, native timestamps, enums, or richer projections.
+`generateDartTestReads` is a single-row helper for `package:postgres`. It supports text and UUID strings, integers, bigints, and booleans. Cast values to text in a test view when a stable textual representation is useful, such as an exact decimal. Use tableSnapshotSql and generateDartTables for parameterized oneWhere, allWhere and countWhere methods on selected relations. Declare behavior fixtures in Dart with scenarioSnapshot, FixtureSpec and FailureSpec. The optional postgres.dart library runs test calls on an existing transaction and checks persisted rows.
 
 ## Develop
 

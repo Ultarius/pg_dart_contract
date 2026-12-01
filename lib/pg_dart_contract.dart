@@ -1,4 +1,5 @@
 export 'src/options.dart' hide Json;
+export 'src/scenario_declarations.dart';
 export 'src/scenarios.dart'
     show ScenarioFailure, ScenarioFixture, Scenarios, readScenarios;
 export 'src/failure_sites.dart';

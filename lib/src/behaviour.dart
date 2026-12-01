@@ -37,7 +37,10 @@ final class BehaviourFixture {
 }
 
 final class BehaviourCheck {
-  const BehaviourCheck(this.name, this.run);
+  const BehaviourCheck(this.name, this.run, {this.fixtureName});
+
+  /// The fixture whose stored rows this check verifies.
+  final String? fixtureName;
 
   final String name;
 
@@ -317,6 +320,7 @@ final class _Checks<A extends Object> {
         }
       }
     },
+    fixtureName: fixture.name,
   );
 
   BehaviourCheck _check(String name, Future<void> Function(Json input) run) =>
