@@ -146,6 +146,23 @@ final class PostgresTestSession {
       row.single as bool,
   ];
 
+  /// Inserts a fixture row with bound values, preserving defaults for omitted columns.
+  Future<Map<String, dynamic>> insert(
+    String relation,
+    Map<String, Object?> values,
+  ) async {
+    if (values.isEmpty) {
+      throw ArgumentError('Supply the fixture columns to insert.');
+    }
+    final table = _relation(relation);
+    final columns = values.keys.map(_name).join(', ');
+    final result = await db.execute(
+      'insert into $table as inserted ($columns) select $columns from jsonb_populate_record(null::$table, \$1::jsonb) returning to_jsonb(inserted)',
+      parameters: [pg.TypedValue(pg.Type.jsonb, values)],
+    );
+    return result.single.single as Map<String, dynamic>;
+  }
+
   /// Changes matching fixture rows using their own PostgreSQL column types.
   Future<int> update(
     String relation, {

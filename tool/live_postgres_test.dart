@@ -154,6 +154,20 @@ grant select (code) on helper.parts to helper_reader;
     },
   );
 
+  test(
+    'fixture inserts keep database defaults and type their values',
+    () async {
+      final row = await session.insert('helper.parts', {
+        'code': "new fixture's code",
+        'kind': 'nut',
+        'price': '12.30',
+      });
+      expect(row['id'], isA<String>());
+      expect(row['mood'], 'calm');
+      expect(row['price'], 12.30);
+    },
+  );
+
   test('a clock is put back as it was', () async {
     final clock = await session.clock('helper.now');
     final body = await _source(session, 'helper.now');
