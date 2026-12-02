@@ -12,7 +12,61 @@ dev_dependencies:
       ref: <commit or tag>
 ```
 
-## Use it
+## Project runner
+
+Set `DATABASE_URL` to a PostgreSQL connection URL for an already migrated database. Put `pg_dart_contract.yaml` beside the consumer's `pubspec.yaml`.
+
+```yaml
+name: box_office
+api_schema: api
+caller_role: authenticated
+table_schemas: [app]
+failure_function: app.fail
+audit_roles: [web_anon]
+```
+
+```sh
+dart run pg_dart_contract generate
+dart run pg_dart_contract check
+dart run pg_dart_contract check --offline
+dart run pg_dart_contract compat --base origin/main
+```
+
+`generate` discovers and validates the contract in a read-only database transaction, then writes the snapshot and Dart files. `check` performs the same compilation and exits nonzero on drift. `check --offline` recompiles from the saved snapshot and needs no database URL. `compat --base` accepts a saved JSON snapshot or a Git revision and compares it with the current saved snapshot.
+
+Paths are relative to the YAML file. The snapshot defaults to `db/contract.snapshot.json`, and Dart files go to `lib/generated`. `output_prefix` or `name` supplies the filename prefix and derived Dart class names such as `BoxOfficeRpc`, `BoxOfficeTables`, `BoxOfficeActor`, and `BoxOfficeError`. The fallback is the API schema for one project or the target name for several. `strict_numbers` and `require_declared_errors` default to true. Projects can opt into tolerant response enum decoding with `unknown_response_enums: true`.
+
+The runner records named roles explicitly granted `USAGE` on the API schema, plus the caller and any `audit_roles`. List roles such as `web_anon` under `audit_roles` when their denied access matters to the audit. `exclude_tables` takes qualified relation names. The runner discovers ordinary and partitioned tables in `table_schemas`, including new tables on subsequent runs. Partition children and extension-owned objects are omitted.
+
+The optional metadata schema defaults to `meta`. The runner reads `errors(code, http_status)`, `actors(name)`, `traits(operation, traits)`, `actions(action, schema)` with optional `errors` and `traits`, and `nodes(type, name, schema)` when those relations exist. Use `errors`, `error_code_column`, and `error_status_column` for a legacy error catalog. The `options` map supports legacy class names and advanced `ContractOptions.fromJson` settings such as dispatcher configuration, nested node settings, and infrastructure errors.
+
+The runner infers supported named composite and table return shapes from the catalog. It derives integer bounds from SQL types, unwraps domains for their base types and nullability, and shares generated response enums with table readers by PostgreSQL enum identity. An explicit `NOT NULL` domain makes a standalone composite field required and non-nullable in the inferred contract. Use optional `declarations` for dynamic JSON and extra wire assertions such as narrower bounds or regexes.
+
+Error discovery follows schema-qualified calls and catalog-recorded dependencies and reads literal calls to `failure_function`. Live generation and checks fail if a discovered site has no associated operation. Link a trigger or an unqualified helper in the declarations file when the path is outside this traversal:
+
+```json
+{
+  "failureSiteOperations": {
+    "app.reserve_lot_trigger: sold_out": ["book_tickets"]
+  }
+}
+```
+
+The keys are `schema.function: code` and the values are operation IDs. A linked literal is inferred for the listed operation. An existing explicit error list must include it. Use `schema.function: *` for a detected call with an unreadable code and supply an explicit error list for its operation. Dispatcher branches continue to require per-action declarations where runtime routing cannot be inferred. Offline checks use the saved contract.
+
+When `unknown_response_enums` is enabled, strict SQL argument enums use an `Input` suffix. Adding an argument of a type already used by a response preserves the response and table enum name.
+
+To configure several products, put each one under `targets` with its own API schema and snapshot path. Root values serve as defaults. The runner processes all targets by default. `--target NAME` restricts the run and `database_url_env` sets the environment variable used by a target.
+
+## PostgREST integration tests
+
+Use `package:pg_dart_contract/postgrest_testing.dart` to open a `PostgrestTestHarness` with a base URL, a `PostgrestJwt.hs256` signer, and a callback supplying each actor's claims. The harness reads the project and snapshot, uses `DATABASE_URL` for the disposable database, and shares `ContractCoverage` across calls. Provide `null` claims for an anonymous actor. Register `harness.close` in suite teardown to verify the transport and release HTTP and PostgreSQL resources.
+
+`harness.checks` runs the declared behavior checks with a `PostgrestBehaviourDriver`. Missing required arguments in generated omission probes are sent directly to PostgREST and excluded from live coverage. Use `harness.rawCall` for explicit negative HTTP cases and assert `harness.unexercised` after the live suite.
+
+`harness.session.truncateTrackedTables()` clears snapshot tables and their dependents and restarts identities. Use it with disposable fixtures. `lockRow` acquires a row lock inside an open transaction, and `waitForLockWaiters` observes waiters from another session. `harness.raceOnRow` holds a row lock until the competing calls reach PostgreSQL and releases it before collecting their outcomes.
+
+## Use the library directly
 
 1. **Configure.** Build `ContractOptions`, in Dart or with `ContractOptions.fromJson`, with the API schema, the caller role and the generated class names.
 2. **Snapshot.** Run `catalogSnapshotSql(options)` on the migrated database. Add the project's own sections and its declared response schemas with `mergeSnapshot`, where a repeated section is an error, and write `encodeSnapshot` to a committed file. The snapshot records grants, so the project's own policy tests can evaluate them.

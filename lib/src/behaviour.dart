@@ -22,6 +22,16 @@ abstract interface class BehaviourDriver<A extends Object> {
   Future<Object?> state(String operation, Json input);
 }
 
+/// Optional route for the generated probe that deliberately omits a confirmation
+/// argument. Ordinary behavior calls continue to use [BehaviourDriver.call].
+abstract interface class StructuralOmissionDriver {
+  Future<CallResult> callWithOmittedArgument(
+    String? credentials,
+    String rpc,
+    Json body,
+  );
+}
+
 /// What a check needs to know about one operation.
 final class BehaviourFixture {
   const BehaviourFixture(this.input, {this.vary, this.outdate});
@@ -260,13 +270,17 @@ final class _Checks<A extends Object> {
       ) async {
         final token = input[confirms.token];
         final call = await _caller(_actor);
-        for (final (name, changed) in [
-          ('without it', {...input}..remove(confirms.token)),
+        for (final (name, changed, omitted) in [
+          ('without it', {...input}..remove(confirms.token), true),
           if (token is String && token.isNotEmpty)
-            ('with another one', {...input, confirms.token: _other(token)}),
+            (
+              'with another one',
+              {...input, confirms.token: _other(token)},
+              false,
+            ),
         ]) {
           await _unchanged(input, () async {
-            final result = await call(changed);
+            final result = await call(changed, omittedArgument: omitted);
             // A required field may already be refused as part of the input.
             if (result.status < 400 || result.status >= 500) {
               _fail('answered ${_describe(result)} $name');
@@ -390,10 +404,21 @@ final class _Checks<A extends Object> {
   }
 
   /// Calls as [actor]. Signing in may write, so it comes before any state is compared.
-  Future<Future<CallResult> Function(Json input)> _caller(String actor) async {
+  Future<Future<CallResult> Function(Json input, {bool omittedArgument})>
+  _caller(String actor) async {
     final credentials = await _credentials(actor);
-    return (input) =>
-        driver.call(credentials, operation.rpc, operation.body(input));
+    return (input, {omittedArgument = false}) {
+      final body = operation.body(input);
+      if (driver case final StructuralOmissionDriver omission
+          when omittedArgument) {
+        return omission.callWithOmittedArgument(
+          credentials,
+          operation.rpc,
+          body,
+        );
+      }
+      return driver.call(credentials, operation.rpc, body);
+    };
   }
 
   Future<void> _unchanged(Json input, Future<void> Function() act) async {

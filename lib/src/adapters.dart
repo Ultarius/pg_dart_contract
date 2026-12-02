@@ -134,6 +134,20 @@ select jsonb_build_object('errors', coalesce(
 from ${_qualified(relation)};
 ''';
 
+/// Reads a table or view with `operation` and `traits` columns.
+String traitSnapshotSql(String relation) =>
+    '''
+select jsonb_build_object('traits', coalesce(jsonb_object_agg_unique(operation, traits), '{}'))
+from ${_qualified(relation)};
+''';
+
+/// Reads the names in a table or view with a `name` column.
+String actorSnapshotSql(String relation) =>
+    '''
+select jsonb_build_object('actors', coalesce(jsonb_agg(name order by name), '[]'))
+from ${_qualified(relation)};
+''';
+
 /// Reads the fixtures and failures that checks are made of, from two tables or views:
 ///
 /// - [fixtures] has the columns `name`, `operation`, `input`, `outputs`, `vary` and `stored`.

@@ -6,6 +6,19 @@ import 'package:http/testing.dart';
 
 import 'validation.dart';
 
+/// Records successful validation across transports. Live server coverage and
+/// stub coverage are tracked independently.
+final class ContractCoverage {
+  final _live = <String>{};
+  final _mock = <String>{};
+
+  late final Set<String> exercised = UnmodifiableSetView(_live);
+  late final Set<String> mockExercised = UnmodifiableSetView(_mock);
+
+  void _record(String entry, {required bool mock}) =>
+      (mock ? _mock : _live).add(entry);
+}
+
 /// Checks RPC requests and successful responses around either HTTP or a stub.
 class ContractTransport extends http.BaseClient {
   ContractTransport(
@@ -14,6 +27,7 @@ class ContractTransport extends http.BaseClient {
     String basePath = '',
     Uri? origin,
     bool passThroughUnmatched = false,
+    ContractCoverage? coverage,
 
     /// Set it for a stub that is not a [MockClient] itself, such as a client around one.
     bool mock = false,
@@ -26,6 +40,7 @@ class ContractTransport extends http.BaseClient {
          mock ||
              inner is MockClient ||
              inner is ContractTransport && inner._mock,
+         coverage,
        );
 
   ContractTransport._(
@@ -35,6 +50,7 @@ class ContractTransport extends http.BaseClient {
     Uri? origin,
     this._passThroughUnmatched,
     this._mock,
+    this._coverage,
   ) : _rpcPath = _rpcPathFor(basePath),
       _origin = _checkedOrigin(origin) {
     if (_passThroughUnmatched && _origin == null) {
@@ -48,6 +64,7 @@ class ContractTransport extends http.BaseClient {
   final String? _origin;
   final bool _passThroughUnmatched;
   final bool _mock;
+  final ContractCoverage? _coverage;
   final _violations = <FormatException>[];
   final _exercised = <String>{};
   late final _coverageView = UnmodifiableSetView(_exercised);
@@ -151,7 +168,7 @@ class ContractTransport extends http.BaseClient {
         response.statusCode,
         _jsonOrNull(bytes),
       );
-      if (error != null) _exercised.add(error);
+      if (error != null) _record(error);
       return _copy(response, request, bytes);
     }
     if (response.statusCode < 200 ||
@@ -166,8 +183,13 @@ class ContractTransport extends http.BaseClient {
       body as Map<String, dynamic>,
       bytes.isEmpty ? null : jsonDecode(utf8.decode(bytes)),
     );
-    if (declaration != null) _exercised.add(declaration);
+    if (declaration != null) _record(declaration);
     return _copy(response, request, bytes);
+  }
+
+  void _record(String entry) {
+    _exercised.add(entry);
+    _coverage?._record(entry, mock: _mock);
   }
 
   /// A proxy may refuse a call with a body that is not JSON.
@@ -263,5 +285,14 @@ class ContractMockTransport extends ContractTransport {
     Future<http.Response> Function(http.Request) respond, {
     String basePath = '',
     Uri? origin,
-  }) : super._(contract, MockClient(respond), basePath, origin, false, true);
+    ContractCoverage? coverage,
+  }) : super._(
+         contract,
+         MockClient(respond),
+         basePath,
+         origin,
+         false,
+         true,
+         coverage,
+       );
 }

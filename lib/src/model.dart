@@ -136,6 +136,10 @@ final class ResponseModel {
   final _sharedEnums = <String, ValueType>{};
   final _planned = <String, String>{};
   final _argumentEnums = <String, ValueType>{};
+  final _responseEnums = <String, ValueType>{};
+
+  Map<String, String> get responseEnums =>
+      _responseEnums.map((key, value) => MapEntry(key, value.name));
 
   void reserve(String name, String context) {
     if (!_names.add(name)) {
@@ -157,6 +161,7 @@ final class ResponseModel {
       }
     }
     for (final type in enums) {
+      if (unknownResponseEnums) continue;
       final key = _enumKey(type);
       plain[key] = dartName(type['name'] as String, upper: true);
       qualified[key] = dartName(
@@ -164,6 +169,28 @@ final class ResponseModel {
         upper: true,
       );
     }
+    void planResponseEnums(Object? node) {
+      switch (node) {
+        case Json():
+          if (node[postgresEnumAnnotation] case final Json type) {
+            final key = 'response enum ${postgresEnumIdentity(type)}';
+            plain[key] = dartName(type['name'] as String, upper: true);
+            qualified[key] = dartName(
+              '${type['schema']}_${type['name']}_response',
+              upper: true,
+            );
+          }
+          for (final value in node.values) {
+            planResponseEnums(value);
+          }
+        case List():
+          for (final value in node) {
+            planResponseEnums(value);
+          }
+      }
+    }
+
+    planResponseEnums(schemas);
     final uses = <String, int>{
       for (final name in _names) name: 1,
       for (final root in schemas.keys) dartName(root, upper: true): 1,
@@ -176,6 +203,24 @@ final class ResponseModel {
         (key, name) => MapEntry(key, uses[name] == 1 ? name : qualified[key]!),
       ),
     );
+    if (unknownResponseEnums) {
+      // Input enum names may move around existing DTOs and response enums.
+      // They do not participate in naming those types.
+      final names = {...uses.keys, ..._planned.values};
+      for (final type in enums) {
+        final key = _enumKey(type);
+        if (_planned.containsKey(key)) continue;
+        final short = dartName('${type['name']}_input', upper: true);
+        final qualified = dartName(
+          '${type['schema']}_${type['name']}_input',
+          upper: true,
+        );
+        _planned[key] = uniqueName(
+          names.contains(short) ? qualified : short,
+          names,
+        );
+      }
+    }
   }
 
   /// The Dart enum for a PostgreSQL enum, shared by every argument that uses it.
@@ -281,6 +326,26 @@ final class ResponseModel {
           strings.length + (listsNull ? 1 : 0) != values.length ||
           (listsNull && !nullable)) {
         throw FormatException('Unsupported enum in $path');
+      }
+      if (schema[postgresEnumAnnotation] case final Json type
+          when _input == null) {
+        final identity = postgresEnumIdentity(type);
+        final result = _responseEnums.putIfAbsent(
+          identity,
+          () => _enumeration(
+            _planned['response enum $identity']!,
+            strings,
+            path,
+            unknown: unknownResponseEnums,
+          ),
+        );
+        if (jsonEncode(result.enumValues!.keys.toList()) !=
+            jsonEncode(strings)) {
+          throw FormatException(
+            'Mismatched labels for ${type['schema']}.${type['name']} in $path',
+          );
+        }
+        return listsNull ? result.asNullable() : result;
       }
       final sharedName = _inputEnumNames[schema];
       final result = sharedName == null
@@ -553,6 +618,11 @@ final class ResponseModel {
 
   static String _enumKey(Json type) => 'enum ${type['schema']}.${type['name']}';
 }
+
+const postgresEnumAnnotation = 'x-pg-enum';
+
+String postgresEnumIdentity(Json type) =>
+    jsonEncode([type['schema'], type['name']]);
 
 /// The definitions of one declared schema. References stay within it.
 final class _Scope {

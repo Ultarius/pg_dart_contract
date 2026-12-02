@@ -12,9 +12,40 @@ part 'src/postgres_privileges.dart';
 
 /// Uses the supplied session, including its open transaction and locks.
 final class PostgresTestSession {
-  const PostgresTestSession(this.db);
+  const PostgresTestSession(this.db, {this._snapshot});
 
   final pg.Session db;
+  final Map<String, dynamic>? _snapshot;
+
+  List<String> get trackedTables =>
+      (_snapshot?['tables'] as Map<String, dynamic>?)?.keys.toList() ??
+      const [];
+
+  /// Clears the tracked tables and their dependents in a disposable database.
+  Future<void> truncateTrackedTables() async {
+    final tables = trackedTables;
+    if (tables.isEmpty) throw StateError('The snapshot has no tracked tables');
+    await db.execute(
+      'truncate ${tables.map(_relation).join(', ')} restart identity cascade',
+    );
+  }
+
+  /// Locks one matching row until the supplied transaction completes.
+  Future<void> lockRow(String relation, Map<String, Object?> where) async {
+    if (db is! pg.TxSession) {
+      throw StateError('A row lock requires an open transaction');
+    }
+    if (where.isEmpty) throw ArgumentError('Supply the row filter');
+    final rows = await db.execute(
+      'select 1 from ${_relation(relation)} t where to_jsonb(t) @> \$1::jsonb limit 2 for update',
+      parameters: [pg.TypedValue(pg.Type.jsonb, where)],
+    );
+    if (rows.length != 1) {
+      throw StateError(
+        'Expected one row to lock in $relation, got ${rows.length}',
+      );
+    }
+  }
 
   /// Executes a SQL expression produced by the contract package.
   Future<Object?> queryValue(String sql) async =>
@@ -195,6 +226,42 @@ final class PostgresTestSession {
             parameters: [pid],
           )).single.single
           as bool;
+
+  /// Waits for at least [count] matching sessions blocked directly or indirectly
+  /// by [blockerPid]. Poll from an independent observer connection.
+  Future<void> waitForLockWaiters(
+    int blockerPid, {
+    required int count,
+    String? queryContains,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    if (count < 1) {
+      throw ArgumentError.value(count, 'count', 'Must be positive');
+    }
+    final clock = Stopwatch()..start();
+    do {
+      final result = await db.execute(
+        r'''
+        with recursive waiters(pid) as (
+          select $1::integer
+          union
+          select activity.pid from pg_stat_activity activity
+          join waiters on waiters.pid = any(pg_blocking_pids(activity.pid))
+          where activity.datname = current_database() and activity.wait_event_type = 'Lock'
+        )
+        select count(*) from waiters join pg_stat_activity using (pid)
+        where pid <> $1 and ($2::text is null or position($2 in query) > 0)
+        ''',
+        parameters: [blockerPid, pg.TypedValue(pg.Type.text, queryContains)],
+      );
+      if ((result.single.single as int) >= count) return;
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    } while (clock.elapsed < timeout);
+    throw StateError(
+      'Expected $count lock waiters for PostgreSQL backend $blockerPid',
+    );
+  }
+
   Future<void> setLockTimeout(Duration timeout) async {
     await db.execute(
       r"select set_config('lock_timeout', $1, false)",

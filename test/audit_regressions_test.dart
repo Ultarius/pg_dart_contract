@@ -196,7 +196,7 @@ void main() {
   print(rpc.decode('unknown').wireValue);
   print(rpc.decode('closed') == StatusResult.unknown);
   try {
-    Kind.fromWire('two');
+    KindInput.fromWire('two');
     throw StateError('A request enum accepted an unknown label');
   } on FormatException {
     print('strict request enum');
@@ -218,6 +218,37 @@ void main() {
       );
     },
   );
+
+  test('adding an enum argument leaves the response enum name unchanged', () {
+    final snapshot = contract({
+      'type': 'object',
+      'properties': {
+        'status': {
+          'type': 'string',
+          'enum': ['confirmed', 'cancelled'],
+          'x-pg-enum': {'schema': 'example', 'name': 'booking_status'},
+        },
+      },
+    });
+    final before = compileDartContract(snapshot, _nullableEnum);
+    final args =
+        ((snapshot['rpcs'] as Map).values.single as Map)['parameters'] as List;
+    args.add({
+      'name': 'p_status',
+      'type': 'example.booking_status',
+      'required': true,
+      'enum': {
+        'schema': 'example',
+        'name': 'booking_status',
+        'values': ['confirmed', 'cancelled'],
+      },
+    });
+    final after = compileDartContract(snapshot, _nullableEnum);
+    expect(after.responseEnums, before.responseEnums);
+    expect(after.responseEnums.values.single, 'BookingStatus');
+    expect(after.source, contains('required BookingStatusInput status'));
+    expect(after.source, contains('enum BookingStatus {'));
+  });
 
   test('native error allowlist checks status separately and live coverage excludes mocks', () async {
     final snapshot = contract({'type': 'string'})

@@ -5,7 +5,10 @@ import 'row_changes.dart';
 /// the section that generateDartTables uses. A column gets the values that its enum type
 /// has, or that a CHECK constraint on only that column lists. A view has none of the
 /// constraints of its tables.
-String tableSnapshotSql(List<String> relations) {
+String tableSnapshotSql(
+  List<String> relations, {
+  bool includeEnumTypes = false,
+}) {
   if (relations.isEmpty) throw const FormatException('No tables are named');
   for (final relation in relations) {
     if (!tableName.hasMatch(relation)) {
@@ -13,6 +16,10 @@ String tableSnapshotSql(List<String> relations) {
     }
   }
   final names = relations.map((name) => "('$name')").join(', ');
+  final enumType = includeEnumTypes
+      ? ''' || jsonb_build_object('enumType', (select jsonb_build_object('schema', ns.nspname, 'name', t.typname)
+           from pg_type t join pg_namespace ns on ns.oid = t.typnamespace where t.oid = a.atttypid))'''
+      : '';
   return '''
 select jsonb_build_object('tables', jsonb_object_agg_unique(relation, definition)) from (
   select r.name as relation, jsonb_build_object(
@@ -22,7 +29,7 @@ select jsonb_build_object('tables', jsonb_object_agg_unique(relation, definition
     'columns', jsonb_agg(jsonb_build_object(
       'name', a.attname, 'type', format_type(a.atttypid, null), 'nullable', not a.attnotnull
     ) || coalesce(
-      (select jsonb_build_object('values', jsonb_agg(e.enumlabel order by e.enumsortorder))
+      (select jsonb_build_object('values', jsonb_agg(e.enumlabel order by e.enumsortorder))$enumType
        from pg_enum e where e.enumtypid = a.atttypid having count(*) > 0),
       (select jsonb_build_object('values', (
          select jsonb_agg(replace(found[1], ${sqlLiteral("''")}, ${sqlLiteral("'")}) order by position)

@@ -2,6 +2,7 @@ import 'package:json_schema/json_schema.dart';
 
 import 'operations.dart';
 import 'options.dart';
+import 'model.dart' show postgresEnumAnnotation;
 
 /// Checks the schema features this package can actually enforce at the wire.
 void checkSchemas(Json contract, ContractOptions options) {
@@ -193,6 +194,13 @@ void _check(
       );
     }
   }
+  if (schema.containsKey(postgresEnumAnnotation) &&
+      (schema[postgresEnumAnnotation] is! Map<String, dynamic> ||
+          schema[postgresEnumAnnotation]['schema'] is! String ||
+          schema[postgresEnumAnnotation]['name'] is! String ||
+          schema['enum'] is! List)) {
+    throw FormatException('$path has invalid PostgreSQL enum metadata');
+  }
   if (strictNumbers) _checkNumber(schema, path, draft, value: value);
   for (final MapEntry(:key, value: child) in schema.entries) {
     if (schemaMaps.contains(key) && child is Json) {
@@ -308,7 +316,12 @@ bool _allowed(String key, int draft) =>
     (draft < 2020 && key == 'additionalItems');
 
 const schemaDefinitions = {'definitions', r'$defs'};
-const _annotations = {'title', 'description', 'default'};
+const _annotations = {
+  'title',
+  'description',
+  'default',
+  postgresEnumAnnotation,
+};
 const schemaAnnotations = {
   ..._annotations,
   r'$comment',

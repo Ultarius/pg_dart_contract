@@ -176,6 +176,9 @@ Set<String>? _roles(Object? declared, Set<String> actors, String id) {
   if (declared is! List || declared.isEmpty) {
     throw FormatException('$id needs at least one role');
   }
+  if (actors.isEmpty) {
+    throw FormatException('$id declares roles but no actors are declared');
+  }
   final roles = declared.cast<String>().toSet();
   final unknown = roles.difference(actors);
   if (unknown.isNotEmpty) {

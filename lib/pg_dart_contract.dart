@@ -19,5 +19,6 @@ export 'src/traits.dart' show Confirms, Repeat, Traits, readActors, readTraits;
 export 'src/snapshot.dart';
 export 'src/validation.dart';
 export 'src/transport.dart';
+export 'src/postgrest_jwt.dart';
 export 'src/table_source.dart';
 export 'src/tables.dart';

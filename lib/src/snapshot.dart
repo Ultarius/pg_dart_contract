@@ -86,12 +86,16 @@ Future<bool> syncContractFile(
   return false;
 }
 
-String catalogSnapshotSql(ContractOptions options) {
+String catalogSnapshotSql(
+  ContractOptions options, {
+  Iterable<String> auditRoles = const [],
+}) {
   final schema = _literal(options.schema);
   final caller = _literal(options.callerRole);
   final roles = {
     options.callerRole,
     ...options.roles,
+    ...auditRoles,
   }.map((role) => '(${_literal(role)})').join(', ');
   return '''
 with routines as (

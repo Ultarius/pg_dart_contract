@@ -26,7 +26,15 @@ final class RpcCall<T> {
 }
 ''';
 
-String generateDartContract(Json contract, ContractOptions options) {
+String generateDartContract(Json contract, ContractOptions options) =>
+    compileDartContract(contract, options).source;
+
+/// Also exposes the stored enum identities used by generated table readers.
+({String source, Map<String, String> responseEnums}) compileDartContract(
+  Json contract,
+  ContractOptions options, {
+  bool allowEmptyActors = false,
+}) {
   if (contract['version'] != 1) {
     throw const FormatException('Unknown contract version');
   }
@@ -72,7 +80,9 @@ String generateDartContract(Json contract, ContractOptions options) {
       ? const <String, int>{}
       : readErrors(contract, options);
   if (options.errors case final config?
-      when errors.isEmpty && config.infrastructure.isEmpty) {
+      when errors.isEmpty &&
+          config.infrastructure.isEmpty &&
+          !config.requireDeclared) {
     throw const FormatException('No errors are declared');
   }
   final errorEnum = errors.isEmpty
@@ -83,11 +93,13 @@ String generateDartContract(Json contract, ContractOptions options) {
   }
   readTraits(contract, options);
   final actors = readActors(contract);
-  final actorEnum = options.actorEnum == null
+  if (actors.isEmpty && options.actorEnum != null && !allowEmptyActors) {
+    throw const FormatException('No actors are declared');
+  }
+  final actorEnum = options.actorEnum == null || actors.isEmpty
       ? null
       : dartName(options.actorEnum!, upper: true);
   if (actorEnum != null) {
-    if (actors.isEmpty) throw const FormatException('No actors are declared');
     model.reserve(actorEnum, 'actors');
   }
   final nodeClass = nested?.nodeClass == null
@@ -475,7 +487,7 @@ T _jsonValue<T>(Object? value, String field) {
   throw FormatException('Expected \$field to be \$T');
 }''');
   }
-  return out.toString();
+  return (source: out.toString(), responseEnums: model.responseEnums);
 }
 
 Iterable<Json> _argumentEnums(Json contract, ContractOptions options) => [
