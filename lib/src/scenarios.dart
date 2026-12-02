@@ -207,6 +207,7 @@ Scenarios readScenarios(Json contract, ContractOptions options) {
     _checkFields(operation, fixture.vary ?? const {}, user);
     for (final MapEntry(key: table, value: rows)
         in (fixture.stored ?? const <String, RowChanges>{}).entries) {
+      _checkColumns(tables, table, rows.alsoChanges, user);
       for (final row in rows.byKind.values.expand((rows) => rows)) {
         _checkColumns(tables, table, row.keys, user);
       }
@@ -494,6 +495,7 @@ final class ScenarioWorld {
       for (final MapEntry(key: table, value: rows)
           in (fixture.stored ?? const <String, RowChanges>{}).entries)
         table: RowChanges(
+          alsoChanges: rows.alsoChanges,
           added: await resolved(rows.added),
           changed: await resolved(rows.changed),
           removed: await resolved(rows.removed),

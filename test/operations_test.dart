@@ -934,6 +934,14 @@ void main() {
     Map<String, dynamic> written() =>
         jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
 
+    Map<String, Object> waivers(Map<String, Map<String, String>> gaps) => {
+      for (final entry in gaps.entries)
+        entry.key: {
+          for (final aspect in entry.value.entries)
+            aspect.key: {'gap': aspect.value, 'reason': aspect.value},
+        },
+    };
+
     test('starts from what is missing today', () async {
       expect(await syncCoverageFile(file, gaps, update: false), isFalse);
       expect(await syncCoverageFile(file, gaps, update: true), isTrue);
@@ -948,7 +956,7 @@ void main() {
       };
       expect(await syncCoverageFile(file, more, update: false), isFalse);
       expect(await syncCoverageFile(file, more, update: true), isFalse);
-      expect(written()['gaps'], gaps);
+      expect(written()['gaps'], waivers(gaps));
     });
 
     test('refuses a gap that is listed without a reason', () async {
@@ -979,15 +987,32 @@ void main() {
         'act.refund': {'errors': 'Unknown.'},
       };
       expect(await sync(next, true), isFalse);
-      expect(written()['gaps'], more);
+      expect(written()['gaps'], waivers(more));
     });
+
+    test(
+      'does not waive a different gap for an already waived aspect',
+      () async {
+        await syncCoverageFile(file, gaps, update: true);
+        final before = file.readAsStringSync();
+        const different = {
+          'act.pay': {'input': 'A different issue.'},
+        };
+        expect(await syncCoverageFile(file, different, update: false), isFalse);
+        expect(await syncCoverageFile(file, different, update: true), isFalse);
+        expect(file.readAsStringSync(), before);
+      },
+    );
 
     test('drops a closed gap, and keeps the reason of another', () async {
       file.writeAsStringSync(
         jsonEncode({
           'aspects': ['input', 'output'],
           'gaps': {
-            'act.pay': {'input': 'Waits for unions.', 'output': 'None.'},
+            'act.pay': {
+              'input': {'gap': 'Unsupported.', 'reason': 'Waits for unions.'},
+              'output': 'None.',
+            },
           },
         }),
       );
@@ -997,7 +1022,9 @@ void main() {
       expect(await syncCoverageFile(file, fewer, update: false), isFalse);
       expect(await syncCoverageFile(file, fewer, update: true), isTrue);
       expect(written()['gaps'], {
-        'act.pay': {'input': 'Waits for unions.'},
+        'act.pay': {
+          'input': {'gap': 'Unsupported.', 'reason': 'Waits for unions.'},
+        },
       });
     });
   });

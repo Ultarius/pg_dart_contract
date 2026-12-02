@@ -44,7 +44,8 @@ create table helper.parts (
   id uuid primary key default gen_random_uuid(), code text not null unique,
   kind text not null check (kind in ('screw', 'nut', 'it''s')), mood helper.mood not null default 'calm',
   size integer, price numeric(8,2) not null default 0, made_on date not null default '2026-01-01',
-  made_at timestamptz, data jsonb, tags text[] not null default '{}', bytes bytea);
+  made_at timestamptz, data jsonb, tags text[] not null default '{}', bytes bytea,
+  ledger_id bigint, exact_amount numeric(35,12));
 create function helper.now() returns timestamptz language sql stable as 'select clock_timestamp()';
 create function helper.add(p_input jsonb) returns jsonb language plpgsql as \$\$
 begin
@@ -282,6 +283,8 @@ grant select (code) on helper.parts to helper_reader;
           'size': 7,
           'price': '12.30',
           'made_at': '2026-01-01T12:00:00Z',
+          'ledger_id': '9007199254740993',
+          'exact_amount': '12345678901234567890123.000000000001',
           'data': {
             'a': [1],
           },
@@ -298,6 +301,8 @@ Future<void> main() async {
   final row = await parts.oneWhere(kind: PartsKind.itS, mood: PartsMood.busy, size: 7, price: '12.30',
     madeOn: '2026-01-01', madeAt: DateTime.utc(2026, 1, 1, 12));
   print([row.code, row.kind.name, row.mood.name, row.size, row.price, row.madeAt!.toUtc(), row.data, row.tags]);
+  final exact = await parts.oneWhere(ledgerId: 9007199254740993);
+  print([exact.ledgerId, exact.exactAmount]);
   print([await parts.countWhere(), await parts.countWhere(whereNull: {PartsColumn.size}), await parts.countWhere(code: "x' or true --")]);
   print(await parts.maybeOneWhere(code: 'none') == null);
   print((await parts.oneWhere(code: "it's")).data);
@@ -311,6 +316,7 @@ Future<void> main() async {
 ''');
       expect(output.trim().split(RegExp(r'\r?\n')), [
         '[b, itS, busy, 7, 12.30, 2026-01-01 12:00:00.000Z, {a: [1]}, [x, y]]',
+        '[9007199254740993, 12345678901234567890123.000000000001]',
         '[2, 1, 0]',
         'true',
         'null',

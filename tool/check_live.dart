@@ -8,7 +8,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:http/http.dart' as http;
 import 'package:pg_dart_contract/pg_dart_contract.dart';
 
 const _options = ContractOptions(
@@ -72,11 +71,10 @@ Future<void> _check(_Stack stack, Directory temp) async {
     throw StateError('The generated API exposed an ungranted RPC.');
   }
 
-  final deskContract = await _checkAdapters(stack);
+  await _checkAdapters(stack);
   await stack.sql('notes', await _fixture('setup.sql', 'booking'));
   await stack.compose(['up', '-d', '--wait', 'api']);
   final address = await stack.compose(['port', 'api', '3000']);
-  await _checkDispatcherHttp(address, deskContract);
   final probe = File('${temp.path}/probe.dart');
   await probe.writeAsString(
     "import 'dart:io';\nimport 'dart:convert';\n$generated\n${await _fixture('live_probe.txt')}\n",
@@ -185,7 +183,7 @@ select body from answer;
 }
 
 /// A database that publishes its actions in a table and through a function.
-Future<DbContract> _checkAdapters(_Stack stack) async {
+Future<void> _checkAdapters(_Stack stack) async {
   const database = 'notes';
   await stack.sql(database, await _fixture('setup.sql', 'desk'));
   await stack.sql(database, 'grant desk_visitor to notes_guest');
@@ -372,75 +370,6 @@ Future<DbContract> _checkAdapters(_Stack stack) async {
     refused = true;
   }
   if (!refused) throw StateError('An action published twice was accepted.');
-  return DbContract.fromJson(
-    encodeSnapshot({...snapshot, ...responses}),
-    options,
-  );
-}
-
-Future<void> _checkDispatcherHttp(String address, DbContract contract) async {
-  const valid = {
-    'version': 'v1',
-    'room': '6f1c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f',
-    'guests': 2,
-    'mood': 'calm',
-  };
-  final origin = Uri.parse('http://$address');
-  final rpc = origin.resolve('/rpc/act');
-  final transport = ContractTransport(contract, http.Client(), origin: origin);
-  final client = HttpClient();
-  try {
-    final success = await transport.post(
-      rpc,
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Profile': 'desk_api',
-      },
-      body: jsonEncode({'p_do': 'book_room', 'p_with': valid}),
-    );
-    final denied = await transport.post(
-      rpc,
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Profile': 'desk_api',
-      },
-      body: jsonEncode({'p_do': 'close_desk', 'p_with': <String, Object>{}}),
-    );
-    transport.verify();
-    if (success.statusCode != 200 ||
-        denied.statusCode != 401 ||
-        _json(denied.body)['code'] != '42501' ||
-        transport.exercised.length != 1 ||
-        !transport.exercised.contains('act.book_room')) {
-      throw StateError(
-        'The live dispatcher did not preserve the permission denial or its coverage.',
-      );
-    }
-    for (final (payload, expectedStatus) in [
-      (valid, 200),
-      ({...valid, 'room': 'invalid'}, 400),
-      ({...valid, 'guests': 0}, 400),
-      ({...valid}..remove('mood'), 400),
-    ]) {
-      // Send directly so the database, rather than a Dart preflight, sees each input.
-      final request = await client.postUrl(rpc);
-      request.headers.contentType = ContentType.json;
-      request.headers.set('Content-Profile', 'desk_api');
-      request.write(jsonEncode({'p_do': 'book_room', 'p_with': payload}));
-      final response = await request.close();
-      final body = _json(await utf8.decoder.bind(response).join());
-      if (response.statusCode != expectedStatus ||
-          (expectedStatus == 400 && body['code'] != 'PT400') ||
-          (expectedStatus == 200 && body['guests'] != 2)) {
-        throw StateError(
-          'Live dispatcher returned ${response.statusCode}: $body',
-        );
-      }
-    }
-  } finally {
-    transport.close();
-    client.close(force: true);
-  }
 }
 
 /// What only a real catalog can show about the arguments of a function.
@@ -550,6 +479,7 @@ final class _Stack {
         'expanded',
         '--concurrency=1',
         'tool/live_booking_test.dart',
+        'tool/live_dispatcher_test.dart',
         'tool/live_postgres_test.dart',
       ],
       workingDirectory: _root.path,

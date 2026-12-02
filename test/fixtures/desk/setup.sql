@@ -1,7 +1,7 @@
 create role desk_visitor nologin;
 create schema desk_api;
 create schema desk_private;
-grant usage on schema desk_api to desk_visitor;
+grant usage on schema desk_api, desk_private to desk_visitor;
 
 -- Writes are published in a table.
 create table desk_private.writes (action text not null, schema jsonb, errors text[], traits jsonb);
@@ -93,6 +93,15 @@ begin
        or coalesce(p_with->>'mood', '') not in ('calm', 'in-progress') then
       raise sqlstate 'PT400' using message = 'Invalid booking input';
     end if;
+    if exists (
+      select key from jsonb_object_keys(p_with) as submitted(key)
+      where not exists (
+        select from desk_private.writes w
+        where w.action = p_do and w.schema->'properties' ? submitted.key
+      )
+    ) then
+      raise sqlstate 'PT400' using message = 'Invalid booking input';
+    end if;
     if (p_with->>'guests')::numeric < 1 or mod((p_with->>'guests')::numeric, 1) <> 0 then
       raise sqlstate 'PT400' using message = 'Invalid guest count';
     end if;
@@ -106,3 +115,7 @@ create function desk_api.opening_day() returns date language sql stable as $$ se
 create function desk_api.raw(p_filter jsonb) returns jsonb language sql stable as $$ select p_filter $$;
 revoke execute on all functions in schema desk_api from public;
 grant execute on all functions in schema desk_api to desk_visitor;
+
+-- The fixture dispatcher reads its declared field names as the caller.
+revoke execute on all functions in schema desk_private from public;
+grant select (action, schema) on desk_private.writes to desk_visitor;

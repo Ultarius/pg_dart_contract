@@ -315,6 +315,42 @@ Future<Map<String, String>> _run(_Shelf shelf, [_Json? contract]) async {
 }
 
 void main() {
+  test('strict row changes account for each updated column', () {
+    final actual = RowChanges.between(
+      [
+        {'id': 1, 'state': 'open', 'amount': 10, 'updated_at': null},
+      ],
+      [
+        {'id': 1, 'state': 'closed', 'amount': 20, 'updated_at': 'now'},
+      ],
+      ['id'],
+    );
+    const expected = RowChanges(
+      changed: [
+        {'id': 1, 'state': 'closed'},
+      ],
+      alsoChanges: ['updated_at'],
+    );
+    expect(actual.differenceFrom(expected, 'app.orders'), isNull);
+    expect(
+      actual.differenceFrom(expected, 'app.orders', strictColumns: true),
+      contains('[amount]'),
+    );
+    expect(
+      actual.differenceFrom(
+        const RowChanges(
+          changed: [
+            {'id': 1, 'state': 'closed', 'amount': 20},
+          ],
+          alsoChanges: ['updated_at'],
+        ),
+        'app.orders',
+        strictColumns: true,
+      ),
+      isNull,
+    );
+  });
+
   test(
     'a Dart output resolver receives the completed fixture input and response',
     () async {

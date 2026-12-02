@@ -130,7 +130,7 @@ String? _argumentGap(Json rpc) {
 }
 
 /// Compares [gaps] with the gaps [file] allows. A new operation needs a declaration, or a
-/// line with a reason that somebody adds by hand. [update] only removes lines that are no
+/// line with a reason that somebody adds by hand. Waivers pin the exact gap as well as a human reason. [update] only removes lines that are no
 /// longer needed. It records the gaps of an aspect once, when the project starts with it.
 Future<bool> syncCoverageFile(
   File file,
@@ -148,35 +148,49 @@ Future<bool> syncCoverageFile(
   final fresh = aspects.difference(started);
   final allowed = {
     for (final entry in (saved['gaps'] as Json).entries)
-      entry.key: (entry.value as Json).cast<String, String>(),
+      entry.key: (entry.value as Json),
   };
   if (fresh.isNotEmpty && !update) {
     stderr.writeln('  ${file.path} does not cover ${fresh.join(', ')} yet.');
     return false;
   }
-  final kept = <String, Map<String, String>>{};
+  final kept = <String, Json>{};
   final missing = <String>[];
   final unexplained = <String>[];
+  final changed = <String>[];
   var listed = 0;
   for (final entry in gaps.entries) {
     for (final aspect in entry.value.entries) {
       if (!aspects.contains(aspect.key)) continue;
-      final reason = fresh.contains(aspect.key)
-          ? aspect.value
-          : allowed[entry.key]?[aspect.key];
-      if (reason == null) {
-        missing.add('${entry.key} ${aspect.key}: ${aspect.value}');
+      final waived = allowed[entry.key]?[aspect.key];
+      final issue = aspect.value;
+      final isFresh = fresh.contains(aspect.key);
+      if (!isFresh && waived == null) {
+        missing.add('${entry.key} ${aspect.key}: $issue');
         continue;
       }
+      final (expected, reason) = switch (waived) {
+        {'gap': final String gap, 'reason': final String why} => (gap, why),
+        final String legacy => (legacy, legacy),
+        null when isFresh => (issue, issue),
+        _ => ('', ''),
+      };
+      if (!isFresh) listed++;
+      if (expected != issue) {
+        changed.add(
+          '${entry.key} ${aspect.key}: expected "$expected", found "$issue"',
+        );
+      }
       if (reason.trim().isEmpty) unexplained.add('${entry.key} ${aspect.key}');
-      if (!fresh.contains(aspect.key)) listed++;
-      (kept[entry.key] ??= {})[aspect.key] = reason;
+      (kept[entry.key] ??= {})[aspect.key] =
+          waived ?? {'gap': issue, 'reason': reason};
     }
   }
   final stale =
       allowed.values.fold(0, (total, aspects) => total + aspects.length) -
       listed;
-  if (update && (stale > 0 || fresh.isNotEmpty)) {
+  final valid = missing.isEmpty && unexplained.isEmpty && changed.isEmpty;
+  if (update && valid && (stale > 0 || fresh.isNotEmpty)) {
     await file.writeAsString(
       encodeSnapshot({'aspects': aspects.toList()..sort(), 'gaps': kept}),
     );
@@ -190,5 +204,8 @@ Future<bool> syncCoverageFile(
   for (final gap in unexplained) {
     stderr.writeln('  No reason is given for $gap in ${file.path}.');
   }
-  return missing.isEmpty && unexplained.isEmpty && (stale == 0 || update);
+  for (final gap in changed) {
+    stderr.writeln('  Coverage gap changed in ${file.path}: $gap');
+  }
+  return valid && (stale == 0 || update);
 }

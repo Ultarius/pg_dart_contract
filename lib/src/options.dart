@@ -17,6 +17,7 @@ final class ContractOptions {
     this.unknownVariants = false,
     this.unknownResponseEnums = false,
     this.strictNumbers = false,
+    this.strictRowChanges = false,
     this.typedCalls = false,
     this.callImport,
     this.tablesClass = 'TestTables',
@@ -64,6 +65,7 @@ final class ContractOptions {
     unknownVariants: json['unknownVariants'] == true,
     unknownResponseEnums: json['unknownResponseEnums'] == true,
     strictNumbers: json['strictNumbers'] == true,
+    strictRowChanges: json['strictRowChanges'] == true,
     typedCalls: json['typedCalls'] == true,
     callImport: json['callImport'] as String?,
     tablesClass: json['tablesClass'] as String? ?? 'TestTables',
@@ -122,6 +124,9 @@ final class ContractOptions {
 
   /// Requires exact numeric data to use strings or bounded safe integers on the wire.
   final bool strictNumbers;
+
+  /// Requires fixtures to account for every changed column of an updated row.
+  final bool strictRowChanges;
 
   /// Gives every call the type of its declared response, and a decoder for it.
   final bool typedCalls;

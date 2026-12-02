@@ -86,6 +86,45 @@ final class PostgresTestSession {
     return [for (final row in result) row.single as Map<String, dynamic>];
   }
 
+  /// Sequential scans started by this transaction on the named relations.
+  Future<int> sequentialScans(List<String> relations) async =>
+      (await db.execute(
+            r"select coalesce(sum(seq_scan), 0)::bigint from pg_catalog.pg_stat_xact_user_tables where schemaname || '.' || relname = any($1::text[])",
+            parameters: [pg.TypedValue(pg.Type.textArray, relations)],
+          )).single.single
+          as int;
+
+  /// Refreshes planner statistics on a fixture relation.
+  Future<void> analyzeRelation(String relation) async {
+    await db.execute('analyze ${_relation(relation)}');
+  }
+
+  /// Trigger and RLS identities published by a migrated database.
+  Future<Set<String>> databaseRules(List<String> schemas) async => {
+    for (final row in await db.execute(
+      r'''
+      select 'trigger ' || n.nspname || '.' || c.relname || '.' || t.tgname || ' ' || t.tgenabled::text
+      from pg_catalog.pg_trigger t
+      join pg_catalog.pg_class c on c.oid = t.tgrelid
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      where not t.tgisinternal and n.nspname = any($1::text[])
+      union all
+      select 'policy ' || n.nspname || '.' || c.relname || '.' || p.polname
+      from pg_catalog.pg_policy p
+      join pg_catalog.pg_class c on c.oid = p.polrelid
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = any($1::text[])
+      union all
+      select 'rls ' || n.nspname || '.' || c.relname || case when c.relforcerowsecurity then ' forced' else '' end
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      where c.relrowsecurity and n.nspname = any($1::text[])
+      ''',
+      parameters: [pg.TypedValue(pg.Type.textArray, schemas)],
+    ))
+      row.single as String,
+  };
+
   /// Names of CHECK constraints belonging to the requested schemas.
   Future<Set<String>> checkConstraints(List<String> schemas) async => {
     for (final row in await db.execute(

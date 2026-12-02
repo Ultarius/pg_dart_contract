@@ -8,7 +8,19 @@ final class RowChanges {
     this.added = const [],
     this.changed = const [],
     this.removed = const [],
-  });
+    this.alsoChanges = const [],
+  }) : _columnDeltas = null;
+
+  const RowChanges._observed(
+    this.added,
+    this.changed,
+    this.removed,
+    this._columnDeltas,
+  ) : alsoChanges = const [];
+
+  /// Additional columns allowed to change when their values are runtime-generated.
+  final List<String> alsoChanges;
+  final Map<Json, Set<String>>? _columnDeltas;
 
   /// Rows as they are afterwards, and a removed one as it was.
   final List<Json> added;
@@ -31,11 +43,21 @@ final class RowChanges {
     };
     if (json is! Json) return RowChanges(added: rows(json));
     for (final kind in json.keys) {
-      if (!const {'added', 'changed', 'removed'}.contains(kind)) {
+      if (!const {
+        'added',
+        'changed',
+        'removed',
+        'alsoChanges',
+      }.contains(kind)) {
         throw FormatException('$user has unknown rows $kind');
       }
     }
+    final columns = json['alsoChanges'] ?? const <String>[];
+    if (columns is! List || columns.any((column) => column is! String)) {
+      throw FormatException('$user needs a list of additional changed columns');
+    }
     return RowChanges(
+      alsoChanges: columns.cast<String>(),
       added: rows(json['added']),
       changed: rows(json['changed']),
       removed: rows(json['removed']),
@@ -57,29 +79,67 @@ final class RowChanges {
     }
     final added = <Json>[];
     final changed = <Json>[];
+    final columnDeltas = <Json, Set<String>>{};
     for (final row in after) {
       final known = old[id(row)];
       if (known == null || known.isEmpty) {
         added.add(row);
-      } else if (!sameJson(known.removeLast(), row)) {
+        continue;
+      }
+      final before = known.removeLast();
+      final changedColumns = {
+        for (final column in {...before.keys, ...row.keys})
+          if (before.containsKey(column) != row.containsKey(column) ||
+              !sameJson(before[column], row[column]))
+            column,
+      };
+      if (changedColumns.isNotEmpty) {
         changed.add(row);
+        columnDeltas[row] = changedColumns;
       }
     }
-    return RowChanges(
-      added: added,
-      changed: changed,
-      removed: [for (final rows in old.values) ...rows],
-    );
+    return RowChanges._observed(added, changed, [
+      for (final rows in old.values) ...rows,
+    ], columnDeltas);
   }
 
   /// What differs from [expected], whose rows give some of the values, or null.
-  String? differenceFrom(RowChanges expected, String table) {
+  String? differenceFrom(
+    RowChanges expected,
+    String table, {
+    bool strictColumns = false,
+  }) {
+    if (strictColumns && changed.isNotEmpty && _columnDeltas == null) {
+      throw StateError(
+        'Strict column comparison requires before and after rows',
+      );
+    }
     for (final MapEntry(key: kind, value: rows) in byKind.entries) {
       final wanted = expected.byKind[kind]!;
       if (rows.length != wanted.length) {
         return '$kind ${rows.length} rows in $table instead of ${wanted.length}';
       }
-      if (!_pairs(wanted, rows)) {
+      bool matches(Json row, Json values) {
+        if (!_has(row, values)) return false;
+        if (!strictColumns || kind != 'changed') return true;
+        return _columnDeltas![row]!.difference({
+          ...values.keys,
+          ...expected.alsoChanges,
+        }).isEmpty;
+      }
+
+      if (!_pairs(wanted, rows, matches)) {
+        if (strictColumns && kind == 'changed' && _pairs(wanted, rows, _has)) {
+          final extra = {
+            for (final row in rows)
+              for (final values in wanted.where((values) => _has(row, values)))
+                ..._columnDeltas![row]!.difference({
+                  ...values.keys,
+                  ...expected.alsoChanges,
+                }),
+          };
+          return 'changed undeclared columns in $table: ${extra.toList()..sort()}';
+        }
         final missing = wanted.firstWhere(
           (row) => !rows.any((found) => _has(found, row)),
           orElse: () => wanted.first,
@@ -91,12 +151,16 @@ final class RowChanges {
   }
 
   /// Whether each wanted row has a found one of its own.
-  static bool _pairs(List<Json> wanted, List<Json> found) {
+  static bool _pairs(
+    List<Json> wanted,
+    List<Json> found,
+    bool Function(Json, Json) matches,
+  ) {
     if (wanted.isEmpty) return true;
     final [first, ...rest] = wanted;
     for (var index = 0; index < found.length; index++) {
-      if (_has(found[index], first) &&
-          _pairs(rest, [...found]..removeAt(index))) {
+      if (matches(found[index], first) &&
+          _pairs(rest, [...found]..removeAt(index), matches)) {
         return true;
       }
     }

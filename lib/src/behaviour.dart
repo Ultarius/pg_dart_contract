@@ -340,7 +340,12 @@ final class _Checks<A extends Object> {
           rowsAfter[table]!.rows,
           rowsAfter[table]!.key,
         );
-        if (found.differenceFrom(rows, table) case final difference?) {
+        if (found.differenceFrom(
+              rows,
+              table,
+              strictColumns: options.strictRowChanges,
+            )
+            case final difference?) {
           _fail(difference);
         }
       }
