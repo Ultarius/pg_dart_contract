@@ -81,7 +81,12 @@ _Json _contract([void Function(_Json contract)? change]) {
           'box': {
             'operation': 'submit.add_box',
             'input': {
-              'code': {r'$unique': 'B'},
+              'code': {
+                r'$concat': [
+                  'A-',
+                  {r'$unique': 'B'},
+                ],
+              },
             },
             'stored': {
               'shelf.boxes': [
@@ -119,6 +124,7 @@ _Json _contract([void Function(_Json contract)? change]) {
               'shelf.items': [
                 {
                   'id': {r'$input': 'item_id'},
+                  'put_by': {r'$caller': true},
                   'box': {r'$input': 'box_id'},
                   'route': {r'$ref': 'box.route'},
                 },
@@ -162,6 +168,8 @@ _Json _contract([void Function(_Json contract)? change]) {
 
 enum _Actor { anonymous, clerk }
 
+Future<Object> _callerId(_Actor actor) async => 'id-${actor.name}';
+
 class _Shelf implements BehaviourDriver<_Actor> {
   _Shelf([this.fault]);
 
@@ -192,6 +200,9 @@ class _Shelf implements BehaviourDriver<_Actor> {
           'id': entry.key,
           'box': entry.value.split(' ').first,
           'route': '/boxes/${entry.value.split(' ').first}',
+          'put_by': fault == 'it stores another author'
+              ? 'id-chief'
+              : 'id-clerk',
         },
     ],
     _ => throw StateError('unknown table $table'),
@@ -292,6 +303,7 @@ Future<Map<String, String>> _run(_Shelf shelf, [_Json? contract]) async {
     named: (actor) => actor.name,
     driver: shelf,
     query: shelf.query,
+    callerId: _callerId,
   )) {
     try {
       await check.run();
@@ -303,6 +315,69 @@ Future<Map<String, String>> _run(_Shelf shelf, [_Json? contract]) async {
 }
 
 void main() {
+  test(
+    'a Dart output resolver receives the completed fixture input and response',
+    () async {
+      final shelf = _Shelf();
+      final contract = _contract((c) {
+        c['scenarios']['fixtures']['box']['outputs']['id'] = {
+          'resolve': 'boxId',
+        };
+      });
+      final checks = behaviourChecks(
+        contract,
+        _options,
+        actors: _Actor.values,
+        named: (a) => a.name,
+        driver: shelf,
+        callerId: _callerId,
+        query: shelf.query,
+        resolvers: {
+          'boxId': (input, response) async {
+            final id = shelf.boxes[input['code']]!;
+            expect(response, {'navigate': '/boxes/$id'});
+            return id;
+          },
+        },
+      );
+      await checks
+          .singleWhere((c) => c.name == 'submit.put: it can answer same_box')
+          .run();
+    },
+  );
+
+  test('resolvers are the ones that fixtures name', () {
+    List<BehaviourCheck> checks(
+      Map<String, FixtureOutput> resolvers, {
+      bool named = true,
+      bool callers = true,
+    }) => behaviourChecks(
+      _contract((c) {
+        if (named) {
+          c['scenarios']['fixtures']['box']['outputs']['id'] = {
+            'resolve': 'boxId',
+          };
+        }
+      }),
+      _options,
+      actors: _Actor.values,
+      named: (a) => a.name,
+      driver: _Shelf(),
+      resolvers: resolvers,
+      callerId: callers ? _callerId : null,
+    );
+    expect(() => checks({}), throwsFormatException);
+    expect(
+      () => checks({'boxId': (_, _) async => 'x'}, named: false),
+      throwsFormatException,
+    );
+    expect(
+      () => checks({'boxId': (_, _) async => 'x'}, callers: false),
+      throwsFormatException,
+    );
+    expect(checks({'boxId': (_, _) async => 'x'}), isNotEmpty);
+  });
+
   test('every failure gets a check, and traits get their fixtures', () async {
     final shelf = _Shelf();
     expect(await _run(shelf), isEmpty);
@@ -312,6 +387,7 @@ void main() {
       actors: _Actor.values,
       named: (actor) => actor.name,
       driver: shelf,
+      callerId: _callerId,
       query: shelf.query,
     ).map((check) => check.name);
     expect(
@@ -338,6 +414,7 @@ void main() {
           actors: _Actor.values,
           named: (actor) => actor.name,
           driver: shelf,
+          callerId: _callerId,
           query: shelf.query,
         ).singleWhere(
           (check) => check.name == 'submit.put: it can answer same_box',
@@ -367,6 +444,7 @@ void main() {
       actors: _Actor.values,
       named: (actor) => actor.name,
       driver: shelf,
+      callerId: _callerId,
       query: shelf.query,
     ).singleWhere((check) => check.name == 'submit.put: it can answer full');
     await check.run();
@@ -412,6 +490,7 @@ void main() {
 
     for (final (fault, message) in [
       ('it stores another box', 'added no row in shelf.items like'),
+      ('it stores another author', 'added no row in shelf.items like'),
       ('it stores nothing', 'added 0 rows in shelf.items instead of 1'),
     ]) {
       test(fault, () async {
@@ -431,6 +510,7 @@ void main() {
         actors: _Actor.values,
         named: (actor) => actor.name,
         driver: _Shelf(),
+        callerId: _callerId,
       ).firstWhere((check) => check.name.contains('changes the rows'));
       await expectLater(
         check.run(),
@@ -511,13 +591,13 @@ void main() {
       ((contract['operationErrors'] as _Json)['submit.put'] as List).add(
         'too_long',
       );
-      ((contract['scenarios'] as _Json)['fixtures']
-              as _Json)['item']['operation'] =
-          'submit.add_box';
+      final scenarios = contract['scenarios'] as _Json;
+      (scenarios['fixtures'] as _Json).remove('item');
+      (scenarios['failures'] as _Json).remove('submit.put!full');
     });
     expect(
       gaps(contract)['submit.put']!['scenarios'],
-      'No fixture calls it. Nothing causes too_long.',
+      'No fixture calls it. Nothing causes full, too_long.',
     );
     expect(
       gaps(
@@ -614,6 +694,67 @@ void main() {
               },
             }),
             'needs itself',
+          ),
+          (
+            'a caller in an input',
+            (c) => item(c)['input']['other_id'] = {r'$caller': true},
+            r'has an unsupported template $caller',
+          ),
+          (
+            'joined text that is not a list',
+            (c) => item(c)['input']['other_id'] = {r'$concat': 'x'},
+            r'has an unsupported template $concat',
+          ),
+          (
+            'a field that its operation does not have',
+            (c) => item(c)['input']['item'] = 'x',
+            'Fixture item has no field item in submit.put',
+          ),
+          (
+            'a field that an RPC does not have',
+            (c) => failures(c)['list!too_long']['input']['which'] = 'x',
+            'has no field which in list',
+          ),
+          (
+            'a fixture without a required field',
+            (c) => c['actions']['put']['schema']['required'] = ['other_id'],
+            'Fixture item needs other_id of submit.put',
+          ),
+          (
+            'a value that its operation refuses',
+            (c) => item(c)['input']['other_id'] = 3,
+            'has a other_id that submit.put refuses',
+          ),
+          (
+            'another value for a field that does not exist',
+            (c) => item(c)['vary'] = {'other': 'x'},
+            'has no field other in submit.put',
+          ),
+          (
+            'a stored column that its table does not have',
+            (c) => c['tables'] = {
+              'shelf.items': {
+                'key': ['id'],
+                'columns': [
+                  {'name': 'id'},
+                  {'name': 'box'},
+                ],
+              },
+            },
+            'Fixture item has no column put_by in shelf.items',
+          ),
+          (
+            'an output column that its table does not have',
+            (c) => c['tables'] = {
+              'shelf.boxes': {
+                'key': ['id'],
+                'columns': [
+                  {'name': 'code'},
+                  {'name': 'route'},
+                ],
+              },
+            },
+            'Fixture box has no column id in shelf.boxes',
           ),
           (
             'an unknown actor',

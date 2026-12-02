@@ -55,6 +55,8 @@ final class BehaviourCheck {
 /// also expect that no other table changes when [BehaviourDriver.state] is a map by table, such as of
 /// [stateSnapshotSql].
 ///
+/// [callerId] identifies an actor the way rows do, for the authors that fixtures store.
+///
 /// [actors] are the values of the generated enum, and [named] gives their wire values.
 List<BehaviourCheck> behaviourChecks<A extends Object>(
   Json contract,
@@ -63,9 +65,23 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
   required String Function(A actor) named,
   required BehaviourDriver<A> driver,
   Map<String, BehaviourFixture> fixtures = const {},
+  Map<String, FixtureOutput> resolvers = const {},
+  Future<Object> Function(A actor)? callerId,
   Future<Object?> Function(String sql)? query,
 }) {
   final scenarios = readScenarios(contract, options);
+  final wanted = scenarioResolvers(scenarios);
+  for (final name in wanted.difference(resolvers.keys.toSet())) {
+    throw FormatException('No Dart resolver for $name');
+  }
+  for (final name in resolvers.keys.toSet().difference(wanted)) {
+    throw FormatException('No fixture uses the resolver $name');
+  }
+  if (callerId == null && scenariosNeedCaller(scenarios)) {
+    throw const FormatException(
+      'The scenarios store their caller, so they need callerId',
+    );
+  }
   final operations = {
     for (final operation in readOperations(contract, options))
       operation.id: operation,
@@ -100,6 +116,7 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
       body,
     ),
     ask,
+    resolvers: resolvers,
   );
   checks = {
     for (final operation in operations.values)
@@ -126,7 +143,7 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
     for (final check in checks.values) ...check.all(),
     for (final fixture in scenarios.fixtures.values)
       if (fixture.stored != null)
-        checks[fixture.operation]!.stored(fixture, world, ask),
+        checks[fixture.operation]!.stored(fixture, world, ask, callerId),
     for (final failure in scenarios.failures)
       checks[failure.operation]!.failure(
         failure,
@@ -283,6 +300,7 @@ final class _Checks<A extends Object> {
     ScenarioFixture fixture,
     ScenarioWorld Function() newWorld,
     Future<Object?> Function(String sql) ask,
+    Future<Object> Function(A actor)? callerId,
   ) => BehaviourCheck(
     '$id: ${fixture.name} changes the rows it says, and no others',
     () async {
@@ -308,7 +326,14 @@ final class _Checks<A extends Object> {
           }
         }
       }
-      final expected = await world.stored(fixture, input, result.body);
+      final expected = await world.stored(
+        fixture,
+        input,
+        result.body,
+        caller: _scenarioActor == anonymous
+            ? null
+            : await callerId?.call(actors[_scenarioActor]!),
+      );
       for (final MapEntry(key: table, value: rows) in expected.entries) {
         final found = RowChanges.between(
           rowsBefore[table]!.rows,

@@ -6,6 +6,9 @@ import 'dart:convert';
 import 'package:postgres/postgres.dart' as pg;
 
 import 'src/behaviour.dart' show stateSnapshotSql;
+import 'src/failure_sites.dart';
+
+part 'src/postgres_privileges.dart';
 
 /// Uses the supplied session, including its open transaction and locks.
 final class PostgresTestSession {
@@ -16,6 +19,16 @@ final class PostgresTestSession {
   /// Executes a SQL expression produced by the contract package.
   Future<Object?> queryValue(String sql) async =>
       (await db.execute(sql, queryMode: pg.QueryMode.simple)).single.single;
+
+  Future<void> traceFailures(String function, {bool on = true}) async {
+    await db.execute(
+      traceFailuresSql(function, on: on),
+      queryMode: pg.QueryMode.simple,
+    );
+  }
+
+  Future<List<FailureSite>> failureSites(String function) async =>
+      readFailureSites(await queryValue(failureSitesSql(function)));
 
   Future<Object?> state(
     List<String> schemas, {
@@ -62,7 +75,7 @@ final class PostgresTestSession {
   }
 
   /// Complete matching rows in a deterministic order, for before/after checks.
-  Future<List<Object?>> rows(
+  Future<List<Map<String, dynamic>>> rows(
     String relation, {
     required Map<String, Object?> where,
   }) async {
@@ -70,8 +83,29 @@ final class PostgresTestSession {
       'select to_jsonb(t) from ${_relation(relation)} t where to_jsonb(t) @> \$1::jsonb order by to_jsonb(t)',
       parameters: [pg.TypedValue(pg.Type.jsonb, where)],
     );
-    return [for (final row in result) row.single];
+    return [for (final row in result) row.single as Map<String, dynamic>];
   }
+
+  /// Names of CHECK constraints belonging to the requested schemas.
+  Future<Set<String>> checkConstraints(List<String> schemas) async => {
+    for (final row in await db.execute(
+      r"select c.conname from pg_catalog.pg_constraint c join pg_catalog.pg_namespace n on n.oid = c.connamespace where c.contype = 'c' and n.nspname = any($1::text[])",
+      parameters: [pg.TypedValue(pg.Type.textArray, schemas)],
+    ))
+      row.single as String,
+  };
+
+  /// Validates a batch with the pg_jsonschema extension in input order.
+  Future<List<bool>> matchesJsonSchema(
+    Map<String, dynamic> schema,
+    List<Object?> inputs,
+  ) async => [
+    for (final row in await db.execute(
+      r'select jsonb_matches_schema($1::json, item) from jsonb_array_elements($2::jsonb) with ordinality as items(item, position) order by position',
+      parameters: [jsonEncode(schema), pg.TypedValue(pg.Type.jsonb, inputs)],
+    ))
+      row.single as bool,
+  ];
 
   /// Changes matching fixture rows using their own PostgreSQL column types.
   Future<int> update(
@@ -149,6 +183,71 @@ final class DisposableClock {
   Future<void> restore() async {
     await _db.execute(_original);
   }
+}
+
+/// A disposable JSONB wrapper that runs a real writer and substitutes a given
+/// response in the same transaction. The wrapper has a private temporary schema.
+final class DisposableJsonResponder {
+  const DisposableJsonResponder._(this.db, this._schema, this._original);
+  final pg.Connection db;
+  final String _schema;
+  final String _original;
+
+  String get function => '$_schema.respond';
+
+  static Future<DisposableJsonResponder> create(
+    pg.Connection db, {
+    required String original,
+    required String role,
+  }) async {
+    final id = (await PostgresTestSession(
+      db,
+    ).call('pg_catalog.gen_random_uuid')) as String;
+    final result = DisposableJsonResponder._(
+      db,
+      'fixture_${id.replaceAll('-', '')}',
+      _relation(original),
+    );
+    await db.runTx((tx) async {
+      await tx.execute('create schema ${_name(result._schema)}');
+      await result._set(tx, null);
+      await tx.execute(
+        'revoke all on function ${_relation(result.function)}(jsonb) from public',
+      );
+      await tx.execute(
+        'grant usage on schema ${_name(result._schema)} to ${_name(role)}',
+      );
+      await tx.execute(
+        'grant execute on function ${_relation(result.function)}(jsonb) to ${_name(role)}',
+      );
+    });
+    return result;
+  }
+
+  /// With [sqlNull] the handler returns SQL NULL. Otherwise null is JSON null.
+  Future<void> respondWith(Object? value, {bool sqlNull = false}) =>
+      _set(db, sqlNull ? null : jsonEncode(value));
+
+  Future<void> _set(pg.Session session, String? json) async {
+    final body =
+        (await session.execute(
+              r"select format('begin perform %s($1); return %L::jsonb; end', $1::text, $2::text)",
+              parameters: [_original, json],
+            )).single.single
+            as String;
+    final ddl =
+        (await session.execute(
+              r"select format('create or replace function %s(jsonb) returns jsonb language plpgsql set search_path = pg_catalog as %L', $1::text, $2::text)",
+              parameters: [_relation(function), body],
+            )).single.single
+            as String;
+    await session.execute(ddl);
+  }
+
+  Future<void> close() => db.runTx((tx) async {
+    await tx.execute('drop function ${_relation(function)}(jsonb)');
+    await tx.execute('drop schema ${_name(_schema)}');
+  });
 }
 
 String _name(String value) {

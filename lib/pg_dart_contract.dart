@@ -1,7 +1,12 @@
 export 'src/options.dart' hide Json;
 export 'src/scenario_declarations.dart';
 export 'src/scenarios.dart'
-    show ScenarioFailure, ScenarioFixture, Scenarios, readScenarios;
+    show
+        FixtureOutput,
+        ScenarioFailure,
+        ScenarioFixture,
+        Scenarios,
+        readScenarios;
 export 'src/failure_sites.dart';
 export 'src/row_changes.dart' show RowChanges;
 export 'src/generator.dart';

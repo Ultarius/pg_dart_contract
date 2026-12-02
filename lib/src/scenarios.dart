@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'operations.dart';
 import 'options.dart';
 import 'row_changes.dart';
+import 'schema_policy.dart';
 import 'traits.dart';
 
 /// A call that succeeds, which others can build on.
@@ -167,11 +168,15 @@ Scenarios readScenarios(Json contract, ContractOptions options) {
         rows.byKind.values.toList(),
         fixtures,
         user,
-        allowed: const {..._functions, r'$input', r'$output'},
+        allowed: const {..._functions, r'$input', r'$output', r'$caller'},
         own: fixture,
       );
     }
     for (final output in fixture.outputs.values) {
+      if (output case {'resolve': final String name}
+          when output.length == 1 && name.isNotEmpty) {
+        continue;
+      }
       if (output
           case {
             'table': final String table,
@@ -194,8 +199,114 @@ Scenarios readScenarios(Json contract, ContractOptions options) {
     }
   }
   _checkCycles(fixtures);
+  final tables = (contract['tables'] as Json?) ?? const {};
+  for (final fixture in fixtures.values) {
+    final user = 'Fixture ${fixture.name}';
+    final operation = operations[fixture.operation]!;
+    _checkFields(operation, fixture.input, user, complete: true);
+    _checkFields(operation, fixture.vary ?? const {}, user);
+    for (final MapEntry(key: table, value: rows)
+        in (fixture.stored ?? const <String, RowChanges>{}).entries) {
+      for (final row in rows.byKind.values.expand((rows) => rows)) {
+        _checkColumns(tables, table, row.keys, user);
+      }
+    }
+    for (final output in fixture.outputs.values) {
+      if (output case {
+        'table': final String table,
+        'where': final Json where,
+        'column': final String column,
+      }) {
+        _checkColumns(tables, table, [...where.keys, column], user);
+      }
+    }
+  }
+  for (final failure in failures) {
+    _checkFields(
+      operations[failure.operation]!,
+      failure.input,
+      'Failure ${failure.id}',
+      valid: false,
+    );
+  }
   return scenarios;
 }
+
+/// Holds [input] to the schema of [operation]: its fields, and the values that are written
+/// out. A failure may send a value that is not [valid].
+void _checkFields(
+  Operation operation,
+  Json input,
+  String user, {
+  bool complete = false,
+  bool valid = true,
+}) {
+  final schema = operation.inputSchema;
+  final properties = schema?['properties'] as Json?;
+  if (operation.action != null &&
+      (properties == null || schema!['additionalProperties'] != false)) {
+    return;
+  }
+  final known = properties?.keys ?? operation.arguments;
+  for (final field in input.keys) {
+    if (!known.contains(field)) {
+      throw FormatException('$user has no field $field in ${operation.id}');
+    }
+  }
+  if (schema == null) return;
+  if (complete) {
+    for (final field in ((schema['required'] as List?) ?? const [])) {
+      if (!input.containsKey(field)) {
+        throw FormatException('$user needs $field of ${operation.id}');
+      }
+    }
+  }
+  if (!valid) return;
+  for (final MapEntry(key: field, :value) in input.entries) {
+    if (jsonEncode(value).contains(r'{"$')) continue;
+    final result = wireSchema({
+      for (final key in [r'$schema', ...schemaDefinitions]) key: ?schema[key],
+      ...properties![field] as Json,
+    }).validate(value);
+    if (!result.isValid) {
+      throw FormatException(
+        '$user has a $field that ${operation.id} refuses: ${result.errors.map((error) => error.message).join('; ')}',
+      );
+    }
+  }
+}
+
+void _checkColumns(
+  Json tables,
+  String table,
+  Iterable<String> columns,
+  String user,
+) {
+  final published = tables[table];
+  if (published is! Json) return;
+  final known = {
+    for (final column in (published['columns'] as List).cast<Json>())
+      column['name'],
+  };
+  for (final column in columns) {
+    if (!known.contains(column)) {
+      throw FormatException('$user has no column $column in $table');
+    }
+  }
+}
+
+/// The resolvers that fixtures name.
+Set<String> scenarioResolvers(Scenarios scenarios) => {
+  for (final fixture in scenarios.fixtures.values)
+    for (final output in fixture.outputs.values) ?output['resolve'] as String?,
+};
+
+/// Whether a fixture stores who called it.
+bool scenariosNeedCaller(Scenarios scenarios) => scenarios.fixtures.values.any(
+  (fixture) => (fixture.stored ?? const <String, RowChanges>{}).values.any(
+    (rows) => jsonEncode(rows.byKind).contains(r'{"$caller":'),
+  ),
+);
 
 /// The errors the checks of [traits] reach.
 Set<String> traitErrors(Traits? traits) => {
@@ -224,7 +335,7 @@ ScenarioFixture _fixture(
   throw FormatException('Unsupported reference $value');
 }
 
-const _functions = {r'$ref', r'$unique', r'$uuid'};
+const _functions = {r'$ref', r'$unique', r'$uuid', r'$concat'};
 final _column = RegExp(r'^[a-z_][a-z0-9_]*$');
 final _failureId = RegExp(r'^([^!#]+)!([^!#]+)(?:#\w+)?$');
 
@@ -255,6 +366,9 @@ void _checkTemplate(
     if (!allowed.contains(key) || template.length != 1) {
       throw FormatException('$user has an unsupported template $key');
     }
+  }
+  if (template.containsKey(r'$concat') && template[r'$concat'] is! List) {
+    throw FormatException('$user has an unsupported template \$concat');
   }
   if (template[r'$ref'] case final reference?) {
     final target = _reference(reference);
@@ -327,9 +441,20 @@ typedef ScenarioCall = Future<({int status, Object? body})> Function(
   Json body,
 );
 
+/// Resolves a fixture output using its executed input and response.
+typedef FixtureOutput = Future<Object?> Function(Json input, Object? response);
+
 /// The records of one check. Nothing in it is shared, so checks do not meet.
 final class ScenarioWorld {
-  ScenarioWorld(this._scenarios, this._operations, this._call, this._query);
+  ScenarioWorld(
+    this._scenarios,
+    this._operations,
+    this._call,
+    this._query, {
+    this.resolvers = const {},
+  });
+
+  final Map<String, FixtureOutput> resolvers;
 
   final Scenarios _scenarios;
   final Map<String, Operation> _operations;
@@ -353,13 +478,15 @@ final class ScenarioWorld {
     return await _resolve(template, '') as Json;
   }
 
-  /// The rows that calling [fixture] with [input] has to change, once it gave [answer].
+  /// The rows that calling [fixture] with [input] has to change, once it gave [answer] to
+  /// [caller].
   Future<Map<String, RowChanges>> stored(
     ScenarioFixture fixture,
     Json input,
-    Object? answer,
-  ) async {
-    final own = _Record(fixture, '', input, answer);
+    Object? answer, {
+    Object? caller,
+  }) async {
+    final own = _Record(fixture, '', input, answer, caller: caller);
     Future<List<Json>> resolved(List<Json> rows) async => [
       for (final row in rows) await _resolve(row, '', own) as Json,
     ];
@@ -417,6 +544,11 @@ final class ScenarioWorld {
     if (template[r'$output'] case final String name?) {
       return _output(own!, name);
     }
+    if (template.containsKey(r'$caller')) return own!.caller;
+    if (template[r'$concat'] case final List parts) {
+      return [for (final part in parts) await _resolve(part, scope, own)]
+          .join();
+    }
     if (template.containsKey(r'$uuid')) return _uuid();
     if (template[r'$unique'] case final prefix?) {
       return '$prefix-$_start-${_next++}';
@@ -442,6 +574,9 @@ final class ScenarioWorld {
 
   Future<Object?> _output(_Record record, String name) async {
     final output = record.fixture.outputs[name]!;
+    if (output['resolve'] case final String name) {
+      return resolvers[name]!(record.input, record.answer);
+    }
     final where = await _resolve(output['where'], record.scope, record) as Json;
     final table = output['table'] as String;
     final found = await _query(
@@ -464,10 +599,17 @@ final class ScenarioWorld {
 }
 
 final class _Record {
-  const _Record(this.fixture, this.scope, this.input, this.answer);
+  const _Record(
+    this.fixture,
+    this.scope,
+    this.input,
+    this.answer, {
+    this.caller,
+  });
 
   final ScenarioFixture fixture;
   final String scope;
   final Json input;
   final Object? answer;
+  final Object? caller;
 }

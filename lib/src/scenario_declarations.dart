@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'options.dart';
 
 /// Data for one successful example, before fixture references are resolved.
@@ -31,25 +33,27 @@ final class FailureSpec {
 Json scenarioSnapshot({
   required Map<String, FixtureSpec> fixtures,
   required Map<String, FailureSpec> failures,
-}) => {
-  'scenarios': {
-    'fixtures': {
-      for (final MapEntry(key: name, value: fixture) in fixtures.entries)
-        name: {
-          'operation': fixture.operation,
-          'input': fixture.input,
-          'outputs': ?fixture.outputs,
-          'vary': ?fixture.vary,
-          'stored': ?fixture.stored,
-        },
+}) => jsonDecode(
+  jsonEncode({
+    'scenarios': {
+      'fixtures': {
+        for (final MapEntry(key: name, value: fixture) in fixtures.entries)
+          name: {
+            'operation': fixture.operation,
+            'input': fixture.input,
+            'outputs': ?fixture.outputs,
+            'vary': ?fixture.vary,
+            'stored': ?fixture.stored,
+          },
+      },
+      'failures': {
+        for (final MapEntry(key: name, value: failure) in failures.entries)
+          name: {
+            'input': failure.input,
+            'after': ?failure.after,
+            'actor': ?failure.actor,
+          },
+      },
     },
-    'failures': {
-      for (final MapEntry(key: name, value: failure) in failures.entries)
-        name: {
-          'input': failure.input,
-          'after': ?failure.after,
-          'actor': ?failure.actor,
-        },
-    },
-  },
-};
+  }),
+) as Json;

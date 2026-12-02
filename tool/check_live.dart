@@ -544,7 +544,14 @@ final class _Stack {
     final postgres = await compose(['port', 'db', '5432']);
     final result = await Process.run(
       Platform.resolvedExecutable,
-      ['test', '--reporter', 'expanded', 'tool/live_booking_test.dart'],
+      [
+        'test',
+        '--reporter',
+        'expanded',
+        '--concurrency=1',
+        'tool/live_booking_test.dart',
+        'tool/live_postgres_test.dart',
+      ],
       workingDirectory: _root.path,
       environment: {
         'CONTRACT_TEST_POSTGREST': 'http://$address',
