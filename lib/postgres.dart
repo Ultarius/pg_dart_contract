@@ -260,6 +260,31 @@ final class PostgresTestSession {
     return result.affectedRows;
   }
 
+  /// Deletes fixture rows matching every filter column and returns the count.
+  /// Non-null filter values use equality in the column's PostgreSQL type.
+  Future<int> delete(
+    String relation, {
+    required Map<String, Object?> where,
+  }) async {
+    if (where.isEmpty) throw ArgumentError('Supply the row filter.');
+    final table = _relation(relation);
+    final filter = Map<String, Object?>.of(where);
+    final predicates = [
+      for (final MapEntry(key: name, :value) in filter.entries)
+        value == null
+            ? 't.${_name(name)} is null'
+            : 't.${_name(name)} = matched.${_name(name)}',
+    ].join(' and ');
+    await requireDisposable();
+    final result = await db.execute(
+      'delete from $table t '
+      'using pg_catalog.jsonb_populate_record(null::$table, \$1::jsonb) matched '
+      'where $predicates',
+      parameters: [pg.TypedValue(pg.Type.jsonb, filter)],
+    );
+    return result.affectedRows;
+  }
+
   /// The identity of this PostgreSQL backend and whether it is blocked on a lock.
   Future<int> backendId() async =>
       (await queryValue('select pg_catalog.pg_backend_pid()')) as int;

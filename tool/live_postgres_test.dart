@@ -607,6 +607,7 @@ snapshot: contract.json
           where: {'id': 1},
           values: {'id': 2},
         ),
+        () => fixture.delete('public.missing', where: {'id': 1}),
         () => fixture.analyzeRelation('public.missing'),
         () => fixture.traceFailures('public.missing'),
         () => fixture.clock('public.missing'),
@@ -752,6 +753,59 @@ snapshot: contract.json
       expect(row['id'], isA<String>());
       expect(row['mood'], 'calm');
       expect(row['price'], 12.30);
+    },
+  );
+
+  test(
+    'fixture deletes use typed equality and SQL null and report counts',
+    () async {
+      const table = 'helper.parts';
+      final row = await session.insert(table, {
+        'code': "it's exact",
+        'kind': 'nut',
+        'price': '1.50',
+        'data': {
+          'nested': {'a': 1},
+        },
+      });
+      await session.insert(table, {
+        'code': 'extended',
+        'kind': 'nut',
+        'data': {
+          'nested': {'a': 1, 'b': 2},
+        },
+      });
+      await session.insert(table, {'code': 'null', 'kind': 'nut'});
+
+      await expectLater(session.delete(table, where: {}), throwsArgumentError);
+      expect(await session.delete(table, where: {'data': {}}), 0);
+      expect(
+        await session.delete(
+          table,
+          where: {
+            'id': row['id'],
+            'code': "it's exact",
+            'price': '1.5',
+            'data': {
+              'nested': {'a': 1},
+            },
+          },
+        ),
+        1,
+      );
+      expect(await session.delete(table, where: {'data': null}), 1);
+      expect((await session.rows(table, where: {})).single['code'], 'extended');
+      expect(
+        await session.delete(
+          table,
+          where: {
+            'data': {
+              'nested': {'a': 1},
+            },
+          },
+        ),
+        0,
+      );
     },
   );
 
