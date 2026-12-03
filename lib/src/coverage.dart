@@ -7,6 +7,7 @@ import 'options.dart';
 import 'scenarios.dart';
 import 'snapshot.dart';
 import 'traits.dart';
+import 'waivers.dart';
 
 /// What the contract does not declare, as `{operation: {aspect: why}}`. The aspects are
 /// `input` and `output`, `errors` for a project that declares its errors, `traits` for one
@@ -138,6 +139,7 @@ Future<bool> syncCoverageFile(
   required bool update,
   Set<String> aspects = const {'input', 'output'},
   bool reviewedOnly = false,
+  bool requireReviewMetadata = false,
 }) async {
   final saved = await file.exists()
       ? jsonDecode(await file.readAsString()) as Json
@@ -159,6 +161,8 @@ Future<bool> syncCoverageFile(
   final missing = <String>[];
   final unexplained = <String>[];
   final changed = <String>[];
+  final reviewProblems = <String>[];
+  final now = DateTime.now();
   var listed = 0;
   for (final entry in gaps.entries) {
     for (final aspect in entry.value.entries) {
@@ -183,6 +187,12 @@ Future<bool> syncCoverageFile(
         );
       }
       if (reason.trim().isEmpty) unexplained.add('${entry.key} ${aspect.key}');
+      final problem = requireReviewMetadata
+          ? waiverReviewProblem(waived, now)
+          : null;
+      if (problem != null) {
+        reviewProblems.add('${entry.key} ${aspect.key} $problem');
+      }
       (kept[entry.key] ??= {})[aspect.key] =
           waived ?? {'gap': issue, 'reason': reason};
     }
@@ -190,7 +200,11 @@ Future<bool> syncCoverageFile(
   final stale =
       allowed.values.fold(0, (total, aspects) => total + aspects.length) -
       listed;
-  final valid = missing.isEmpty && unexplained.isEmpty && changed.isEmpty;
+  final valid =
+      missing.isEmpty &&
+      unexplained.isEmpty &&
+      changed.isEmpty &&
+      reviewProblems.isEmpty;
   if (update && valid && (stale > 0 || fresh.isNotEmpty)) {
     await file.writeAsString(
       encodeSnapshot({'aspects': aspects.toList()..sort(), 'gaps': kept}),
@@ -207,6 +221,9 @@ Future<bool> syncCoverageFile(
   }
   for (final gap in changed) {
     stderr.writeln('  Coverage gap changed in ${file.path}: $gap');
+  }
+  for (final problem in reviewProblems) {
+    stderr.writeln('  Waiver in ${file.path}: $problem.');
   }
   return valid && (stale == 0 || update);
 }

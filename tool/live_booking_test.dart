@@ -1,10 +1,12 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:pg_dart_contract/pg_dart_contract.dart';
+import 'package:pg_dart_contract/postgres.dart';
+import 'package:pg_dart_contract/postgrest_testing.dart';
+import 'package:pg_dart_contract/project.dart';
 import 'package:postgres/postgres.dart' as pg;
 import 'package:test/test.dart';
 
@@ -73,6 +75,13 @@ void main() {
     'postgres://${_requiredEnvironment('CONTRACT_TEST_POSTGRES')}',
   );
   final jwtSecret = _requiredEnvironment('CONTRACT_TEST_JWT_SECRET');
+  final databaseUrl = address.replace(
+    scheme: 'postgresql',
+    path: '/notes',
+    userInfo:
+        'postgres:${Uri.encodeComponent(_requiredEnvironment('CONTRACT_TEST_DB_PASSWORD'))}',
+    queryParameters: {'sslmode': 'disable'},
+  );
   final endpoint = pg.Endpoint(
     host: address.host,
     port: address.port,
@@ -90,18 +99,35 @@ void main() {
 
   late pg.Connection db;
   late Map<String, dynamic> snapshot;
+  late ContractProject project;
   DbContract? validator;
   final liveCoverage = <String>{};
 
   setUpAll(() async {
     db = await connect();
     addTearDown(db.close);
+    await PostgresTestSession(db).requireDisposable();
     final catalog = await db.execute(catalogSnapshotSql(_options));
     snapshot = mergeSnapshot([
       catalog.single.single as Map<String, dynamic>,
       _declarations,
     ]);
     validator = DbContract.fromJson(encodeSnapshot(snapshot), _options);
+    final directory = await Directory.systemTemp.createTemp(
+      'booking-contract-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    project = ContractProject.parse('''
+api_schema: booking_api
+caller_role: booking_member
+options:
+  errors:
+    infrastructure:
+      '42501': [403]
+''', configPath: '${directory.path}/pg_dart_contract.yaml').single;
+    final saved = project.file(project.snapshot);
+    await saved.parent.create(recursive: true);
+    await saved.writeAsString(encodeSnapshot(snapshot));
   });
 
   tearDownAll(() {
@@ -115,7 +141,12 @@ void main() {
   });
 
   ContractTransport transport() {
-    final client = ContractTransport(validator!, http.Client(), origin: origin);
+    final client = ContractTransport(
+      validator!,
+      http.Client(),
+      origin: origin,
+      requireProfile: true,
+    );
     addTearDown(() {
       try {
         client.verify();
@@ -126,6 +157,48 @@ void main() {
     });
     return client;
   }
+
+  Future<PostgrestTestHarness<_Actor>> openHarness(
+    String tenant, {
+    Uri? database,
+    PostgrestTargetHandshake<_Actor>? targetHandshake,
+    ContractCoverage? coverage,
+  }) => PostgrestTestHarness.open(
+    project: project,
+    baseUrl: origin,
+    databaseUrl: (database ?? databaseUrl).toString(),
+    jwt: PostgrestJwt.hs256(jwtSecret),
+    claims: (actor) => {'role': 'booking_${actor.name}', 'tenant_id': tenant},
+    targetHandshake: targetHandshake,
+    coverage: coverage,
+  );
+
+  PostgrestTargetHandshake<_Actor> bookingHandshake(String tenant) =>
+      (session, driver, challenge) async {
+        final marker = await session.insert('booking_data.slots', {
+          'tenant_id': tenant,
+          'preview_token': challenge,
+          'price': '19.99',
+        });
+        try {
+          final token = await driver.credentials(_Actor.member);
+          final result = await driver.rawCall(token, 'quote_slot', {
+            'p_slot': marker['id'],
+          });
+          if (result case (
+            status: 200,
+            body: {'preview': final String nonce},
+          )) {
+            return nonce;
+          }
+          return null;
+        } finally {
+          await session.db.execute(
+            r'delete from booking_data.slots where id = $1::uuid',
+            parameters: [marker['id']],
+          );
+        }
+      };
 
   test(
     'JWT roles, retries, and stale previews preserve fixture-scoped state',
@@ -201,64 +274,45 @@ void main() {
   test('two blocked PostgREST sessions produce one booking and one exact outbox event', () async {
     final tenant = await _newId(db);
     final slot = await _seedSlot(db, tenant);
-    final token = _token(jwtSecret, _Actor.member, tenant);
     final requestIds = [await _newId(db), await _newId(db)];
-    final clients = [transport(), transport()];
-    final preview = await _preview(clients.first, origin, token, slot);
-    final blocker = await connect();
-    addTearDown(blocker.close);
-    final lockHeld = Completer<void>();
-
-    // Both calls must get as far as PostgreSQL while the independently held
-    // row lock is active. The observer sees the waiter chain before release.
-    final attempts = Future.wait([
-      for (var index = 0; index < clients.length; index++)
-        lockHeld.future.then(
-          (_) => _post(clients[index], origin, 'book_slot', token, {
+    final harness = await openHarness(
+      tenant,
+      targetHandshake: bookingHandshake(tenant),
+    );
+    addTearDown(() async {
+      liveCoverage.addAll(harness.coverage.exercised);
+      await harness.close();
+    });
+    expect(harness.coverage.exercised, isEmpty);
+    final slots = await harness.session.rows(
+      'booking_data.slots',
+      where: {'tenant_id': tenant},
+    );
+    expect(slots.map((row) => row['id']), [slot]);
+    final preview = await harness.rpc(_Actor.member, 'quote_slot', {
+      'p_slot': slot,
+    }, (body) => (body as Map)['preview'] as String);
+    final responses = await harness.raceOnRow(
+      'booking_data.slots',
+      {'id': slot},
+      queryContains: 'book_slot',
+      calls: [
+        for (final requestId in requestIds)
+          () => harness.call(_Actor.member, 'book_slot', {
             'p_slot': slot,
-            'p_request': requestIds[index],
+            'p_request': requestId,
             'p_preview': preview,
           }),
-        ),
-    ]);
-    Future<void> holdLock() async {
-      try {
-        await blocker.runTx((tx) async {
-          final pid =
-              (await tx.execute('select pg_backend_pid()')).single.single
-                  as int;
-          await tx.execute(
-            pg.Sql.named(
-              'select id from booking_data.slots where id = @slot::uuid for update',
-            ),
-            parameters: {'slot': slot},
-          );
-          lockHeld.complete();
-          await _waitForBothSessions(db, pid);
-        });
-      } catch (error, stack) {
-        if (!lockHeld.isCompleted) lockHeld.completeError(error, stack);
-        rethrow;
-      }
-    }
-
-    late final List<http.Response> responses;
-    await Future.wait<void>([
-      attempts.then((value) {
-        responses = value;
-      }),
-      holdLock(),
-    ]);
+      ],
+    );
     expect(
-      responses.map((response) => response.statusCode),
+      responses.map((response) => response.status),
       unorderedEquals([200, 409]),
     );
-    final winner = responses.indexWhere(
-      (response) => response.statusCode == 200,
-    );
-    final book = _body(responses[winner]) as Map<String, dynamic>;
+    final winner = responses.indexWhere((response) => response.status == 200);
+    final book = responses[winner].body as Map<String, dynamic>;
     expect(book['total'], '20.01');
-    expect(_body(responses[1 - winner]), containsPair('hint', 'slot_taken'));
+    expect(responses[1 - winner].body, containsPair('hint', 'slot_taken'));
     expect(await _state(db, slot), {
       'slot': {'price': '19.99', 'closed': false, 'preview': preview},
       'reservations': [
@@ -277,6 +331,41 @@ void main() {
       ],
     });
   });
+
+  test('harness refuses an unmarked database before the handshake', () async {
+    await expectLater(
+      openHarness(
+        await _newId(db),
+        database: databaseUrl.replace(path: '/postgres'),
+        targetHandshake: (_, _, _) async => fail('The handshake must not run'),
+      ),
+      throwsStateError,
+    );
+  });
+
+  test(
+    'harness refuses a different marked database on the same server',
+    () async {
+      final coverage = ContractCoverage();
+      final tenant = await _newId(db);
+      await expectLater(
+        openHarness(
+          tenant,
+          database: databaseUrl.replace(path: '/notes_other'),
+          coverage: coverage,
+          targetHandshake: bookingHandshake(tenant),
+        ),
+        throwsA(
+          isStateError.having(
+            (error) => error.message,
+            'message',
+            contains('challenge'),
+          ),
+        ),
+      );
+      expect(coverage.exercised, isEmpty);
+    },
+  );
 
   test('PostgreSQL rejects a negative price and leaves no row', () async {
     final tenant = await _newId(db);
@@ -462,27 +551,3 @@ Future<Object?> _state(pg.Session db, String slot) async => (await db.execute(
 '''),
   parameters: {'slot': slot},
 )).single.single;
-
-Future<void> _waitForBothSessions(pg.Session db, int blocker) async {
-  final elapsed = Stopwatch()..start();
-  while (elapsed.elapsed < const Duration(seconds: 10)) {
-    final waiting = (await db.execute(
-      pg.Sql.named('''
-      with recursive waiters(pid) as (
-        select @blocker::integer
-        union
-        select activity.pid from pg_stat_activity activity
-        join waiters on waiters.pid = any(pg_blocking_pids(activity.pid))
-        where activity.datname = current_database() and activity.wait_event_type = 'Lock'
-          and position('book_slot' in activity.query) > 0
-      ) select count(*) - 1 from waiters
-    '''),
-      parameters: {'blocker': blocker},
-    )).single.single;
-    if (waiting == 2) return;
-    await Future<void>.delayed(const Duration(milliseconds: 25));
-  }
-  throw StateError(
-    'Both PostgREST calls must be blocked before releasing the slot',
-  );
-}

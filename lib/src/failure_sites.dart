@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'disposable_database.dart';
 import 'options.dart';
 
 /// One call of the function that refuses requests, such as `ui.fail('gone')`.
@@ -103,17 +104,27 @@ String traceFailuresSql(String function, {bool on = true}) {
   final name = _function(function);
   final [schema, bare] = name.split('.');
   final original = '$schema.${bare}_untraced';
+  const guard =
+      '''
+  if ($disposableDatabaseSql) is distinct from true then
+    raise exception '$disposableDatabaseRequired';
+  end if;''';
   return on
       ? '''
 do \$trace\$
 declare
-  target regprocedure := '$name'::regproc::regprocedure;
-  definition text := pg_get_functiondef(target);
-  header text := substr(definition, 1, strpos(definition, E'\\nAS ') - 1);
-  names text := (select string_agg(format('\$%s', i), ', ') from generate_series(1, (select pronargs from pg_proc where oid = target)) i);
+  target regprocedure;
+  definition text;
+  header text;
+  names text;
   grantee regrole;
 begin
+$guard
   if to_regproc('$original') is not null then return; end if;
+  target := '$name'::regproc::regprocedure;
+  definition := pg_get_functiondef(target);
+  header := substr(definition, 1, strpos(definition, E'\\nAS ') - 1);
+  names := (select string_agg(format('\$%s', i), ', ') from generate_series(1, (select pronargs from pg_proc where oid = target)) i);
   execute replace(definition, '$name(', '$original(');
   for grantee in select acl.grantee::regrole from pg_proc p, aclexplode(p.proacl) acl
     where p.oid = target and acl.grantee <> 0 and acl.privilege_type = 'EXECUTE' loop
@@ -139,6 +150,7 @@ end \$trace\$;
       : '''
 do \$trace\$
 begin
+$guard
   if to_regproc('$original') is null then return; end if;
   execute replace(pg_get_functiondef('$original'::regproc), '$original(', '$name(');
   drop function $original;

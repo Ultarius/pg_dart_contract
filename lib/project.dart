@@ -9,6 +9,7 @@ import 'package:yaml/yaml.dart';
 import 'pg_dart_contract.dart';
 import 'src/model.dart' show dartName;
 import 'src/project_snapshot.dart';
+import 'src/waivers.dart';
 
 typedef _Json = Map<String, dynamic>;
 
@@ -69,6 +70,15 @@ final class ContractProject {
       if (!RegExp(r'^[A-Za-z0-9_]+$').hasMatch(project.outputPrefix)) {
         throw const FormatException('Expected an identifier in output_prefix');
       }
+      if (config['require_waiver_review'] case final value?
+          when value is! bool) {
+        throw const FormatException(
+          'Expected a boolean in require_waiver_review',
+        );
+      }
+      if (project.acceptedBreaks case final file? when file.trim().isEmpty) {
+        throw const FormatException('Expected a path in accepted_breaks');
+      }
       return project;
     } on TypeError {
       throw FormatException('Invalid configuration for $name in ${file.path}');
@@ -87,6 +97,7 @@ final class ContractProject {
       path.join(outputDirectory, '${outputPrefix}_tables.g.dart');
   String? get readsArtifact => _config['test_reads_output'] as String?;
   String? get coverageFile => _config['coverage_file'] as String?;
+  String? get acceptedBreaks => _config['accepted_breaks'] as String?;
 
   Iterable<String> get artifactPaths => [
     snapshot,
@@ -94,6 +105,7 @@ final class ContractProject {
     tablesArtifact,
     ?readsArtifact,
     ?coverageFile,
+    ?acceptedBreaks,
   ];
   final ContractOptions options;
   final _Json _config;
@@ -215,8 +227,72 @@ final class ContractProject {
       contractGaps(contract, optionsFor(contract)),
       update: update,
       reviewedOnly: true,
+      requireReviewMetadata: _config['require_waiver_review'] == true,
       aspects: const {'input', 'output', 'errors', 'traits', 'scenarios'},
     );
+  }
+
+  /// Requires exact waivers for [issues] and rejects entries that are resolved
+  /// or expired. Waivers belong to the baseline named in the file.
+  Future<bool> checkCompatibility(
+    String base,
+    List<CompatibilityIssue> issues,
+  ) async {
+    final location = acceptedBreaks;
+    final waivers = <(String, String), bool>{};
+    var valid = true;
+    if (location != null) {
+      final saved = await _readObject(file(location));
+      if (saved['base'] != base || saved['breaks'] is! List) {
+        throw FormatException('$location must name base $base and list breaks');
+      }
+      final now = DateTime.now();
+      for (final entry in saved['breaks'] as List) {
+        if (entry
+            case {
+              'operation': final String operation,
+              'message': final String message,
+            }
+            when operation.trim().isNotEmpty && message.trim().isNotEmpty) {
+          final key = (operation, message);
+          if (waivers.containsKey(key)) {
+            throw FormatException(
+              'Duplicate compatibility waiver in $location: $operation: $message',
+            );
+          }
+          final problem = waiverReviewProblem(entry, now);
+          waivers[key] = problem == null;
+          if (problem != null) {
+            stderr.writeln('$location: $operation: $message $problem.');
+            valid = false;
+          }
+        } else {
+          throw FormatException(
+            'Expected an operation and exact message in $location',
+          );
+        }
+      }
+    }
+    final present = {
+      for (final issue in issues) (issue.operation, issue.message),
+    };
+    for (final (operation, message) in waivers.keys.toSet().difference(
+      present,
+    )) {
+      stderr.writeln(
+        '$location: compatibility waiver is obsolete for $operation: $message',
+      );
+      valid = false;
+    }
+    for (final issue in issues) {
+      if (waivers[(issue.operation, issue.message)] == true) {
+        stdout.writeln('$name: waived $issue');
+      } else {
+        stderr.writeln('$name: $issue');
+        valid = false;
+      }
+    }
+    return valid;
   }
 
   Future<bool> sync(

@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'package:postgres/postgres.dart' as pg;
 
 import 'src/behaviour.dart' show stateSnapshotSql;
+import 'src/disposable_database.dart';
 import 'src/failure_sites.dart';
 
 part 'src/postgres_privileges.dart';
@@ -16,6 +17,18 @@ final class PostgresTestSession {
 
   final pg.Session db;
   final Map<String, dynamic>? _snapshot;
+  static final _disposable = Expando<Future<void>>();
+
+  /// Requires the exact database comment `pg_dart_contract:disposable`.
+  /// The result is cached for the supplied session.
+  Future<void> requireDisposable() => _disposable[db] ??= _verifyDisposable();
+
+  Future<void> _verifyDisposable() async {
+    final result = await db.execute(disposableDatabaseSql);
+    if (result.single.single != true) {
+      throw StateError(disposableDatabaseRequired);
+    }
+  }
 
   List<String> get trackedTables =>
       (_snapshot?['tables'] as Map<String, dynamic>?)?.keys.toList() ??
@@ -25,6 +38,7 @@ final class PostgresTestSession {
   Future<void> truncateTrackedTables() async {
     final tables = trackedTables;
     if (tables.isEmpty) throw StateError('The snapshot has no tracked tables');
+    await requireDisposable();
     await db.execute(
       'truncate ${tables.map(_relation).join(', ')} restart identity cascade',
     );
@@ -36,6 +50,7 @@ final class PostgresTestSession {
       throw StateError('A row lock requires an open transaction');
     }
     if (where.isEmpty) throw ArgumentError('Supply the row filter');
+    await requireDisposable();
     final rows = await db.execute(
       'select 1 from ${_relation(relation)} t where to_jsonb(t) @> \$1::jsonb limit 2 for update',
       parameters: [pg.TypedValue(pg.Type.jsonb, where)],
@@ -47,11 +62,30 @@ final class PostgresTestSession {
     }
   }
 
-  /// Executes a SQL expression produced by the contract package.
-  Future<Object?> queryValue(String sql) async =>
-      (await db.execute(sql, queryMode: pg.QueryMode.simple)).single.single;
+  /// Reads one SQL value. A caller-owned writable transaction requires the
+  /// disposable marker, since only its caller can choose its access mode.
+  Future<Object?> queryValue(String sql) async {
+    Future<Object?> read(pg.Session session) async => (await session.execute(
+      sql,
+      queryMode: pg.QueryMode.extended,
+    )).single.single;
+
+    final session = db;
+    if (session is pg.Connection) {
+      return session.runTx(
+        read,
+        settings: pg.TransactionSettings(accessMode: pg.AccessMode.readOnly),
+      );
+    }
+    if ((await session.execute('show transaction_read_only')).single.single !=
+        'on') {
+      await requireDisposable();
+    }
+    return read(session);
+  }
 
   Future<void> traceFailures(String function, {bool on = true}) async {
+    await requireDisposable();
     await db.execute(
       traceFailuresSql(function, on: on),
       queryMode: pg.QueryMode.simple,
@@ -72,6 +106,11 @@ final class PostgresTestSession {
   /// Calls a schema-qualified PostgreSQL function with bound arguments.
   /// Maps and lists are sent as JSONB. Use a typed value for other wire types.
   Future<Object?> call(String function, [List<Object?> args = const []]) async {
+    await requireDisposable();
+    return _call(function, args);
+  }
+
+  Future<Object?> _call(String function, List<Object?> args) async {
     final params = [
       for (final value in args)
         if (value is Map || value is List)
@@ -93,12 +132,13 @@ final class PostgresTestSession {
     List<Object?> args, {
     required Map<String, String> headers,
   }) async {
+    await requireDisposable();
     Future<Object?> run(pg.Session tx) async {
       await tx.execute(
         r"select set_config('request.headers', $1, true)",
         parameters: [jsonEncode(headers)],
       );
-      return PostgresTestSession(tx).call(function, args);
+      return PostgresTestSession(tx)._call(function, args);
     }
 
     final session = db;
@@ -127,6 +167,7 @@ final class PostgresTestSession {
 
   /// Refreshes planner statistics on a fixture relation.
   Future<void> analyzeRelation(String relation) async {
+    await requireDisposable();
     await db.execute('analyze ${_relation(relation)}');
   }
 
@@ -186,6 +227,7 @@ final class PostgresTestSession {
       throw ArgumentError('Supply the fixture columns to insert.');
     }
     final table = _relation(relation);
+    await requireDisposable();
     final columns = values.keys.map(_name).join(', ');
     final result = await db.execute(
       'insert into $table as inserted ($columns) select $columns from jsonb_populate_record(null::$table, \$1::jsonb) returning to_jsonb(inserted)',
@@ -204,6 +246,7 @@ final class PostgresTestSession {
       throw ArgumentError('Supply a filter and the fields to update.');
     }
     final table = _relation(relation);
+    await requireDisposable();
     final assignments = [
       for (final key in values.keys) '${_name(key)} = updated.${_name(key)}',
     ].join(', ');
@@ -219,7 +262,7 @@ final class PostgresTestSession {
 
   /// The identity of this PostgreSQL backend and whether it is blocked on a lock.
   Future<int> backendId() async =>
-      (await call('pg_catalog.pg_backend_pid')) as int;
+      (await queryValue('select pg_catalog.pg_backend_pid()')) as int;
   Future<bool> waitingForLock(int pid) async =>
       (await db.execute(
             r'select exists (select from pg_locks where pid = $1 and not granted)',
@@ -278,6 +321,7 @@ final class PostgresTestSession {
 
   /// Saves the definition so the caller can restore the clock in teardown.
   Future<DisposableClock> clock(String function) async {
+    await requireDisposable();
     final name = _relation(function);
     final original =
         (await db.execute(

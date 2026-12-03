@@ -33,6 +33,7 @@ final class PostgrestBehaviourDriver<A extends Object>
       _raw,
       origin: Uri.parse(_baseUrl.origin),
       basePath: _baseUrl.path,
+      requireProfile: true,
       coverage: coverage,
     );
   }
@@ -141,6 +142,15 @@ final class PostgrestBehaviourDriver<A extends Object>
   }
 }
 
+/// Seeds a fresh challenge via [session] and returns what was read back through
+/// the actual HTTP target. Use [driver]'s raw call to keep bootstrap probes out
+/// of live coverage. The callback owns fixture cleanup.
+typedef PostgrestTargetHandshake<A extends Object> = Future<String?> Function(
+  PostgresTestSession session,
+  PostgrestBehaviourDriver<A> driver,
+  String challenge,
+);
+
 /// Owns the client, database session, and live coverage for a test suite. The
 /// caller controls fixture setup, calls, and assertions and closes it in teardown.
 final class PostgrestTestHarness<A extends Object> {
@@ -168,6 +178,7 @@ final class PostgrestTestHarness<A extends Object> {
     ContractProject? project,
     List<String>? stateSchemas,
     ContractCoverage? coverage,
+    PostgrestTargetHandshake<A>? targetHandshake,
   }) async {
     final config = project ?? (await ContractProject.load()).single;
     final url =
@@ -183,8 +194,10 @@ final class PostgrestTestHarness<A extends Object> {
       config.optionsFor(snapshot),
     );
     final db = await pg.Connection.openFromUrl(url);
+    PostgrestBehaviourDriver<A>? driver;
     try {
       final session = PostgresTestSession(db, snapshot: snapshot);
+      await session.requireDisposable();
       final schemas =
           stateSchemas ??
           session.trackedTables
@@ -192,7 +205,7 @@ final class PostgrestTestHarness<A extends Object> {
               .toSet()
               .toList();
       final exercised = coverage ?? ContractCoverage();
-      final driver = PostgrestBehaviourDriver<A>(
+      driver = PostgrestBehaviourDriver<A>(
         baseUrl: baseUrl,
         contract: contract,
         jwt: jwt,
@@ -213,6 +226,16 @@ final class PostgrestTestHarness<A extends Object> {
         },
         coverage: exercised,
       );
+      if (targetHandshake != null) {
+        final challenge = (await session.queryValue(
+          'select pg_catalog.gen_random_uuid()::text',
+        )) as String;
+        if (await targetHandshake(session, driver, challenge) != challenge) {
+          throw StateError(
+            'PostgREST did not return the challenge seeded through the test database connection',
+          );
+        }
+      }
       return PostgrestTestHarness._(
         snapshot,
         contract,
@@ -222,6 +245,7 @@ final class PostgrestTestHarness<A extends Object> {
         url,
       );
     } catch (_) {
+      driver?.close();
       await db.close();
       rethrow;
     }

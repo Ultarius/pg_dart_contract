@@ -106,7 +106,11 @@ Scenarios never declare an error. Each belongs to the list of its operation, or 
 
 ### Failures that nobody declared
 
-A list can leave out a failure that the database has. `failureSitesSql('ui.fail')` lists every call of the function that refuses requests. On a disposable database, `traceFailuresSql` makes that function name its caller in the `details` of an answer, which `failureSiteOf` reads. `unreachedFailures` then lists the calls that no check has reached. An accepted one needs a reason, and is listed again once it was reached or is gone.
+A list can leave out a failure that the database has. Use three checks together.
+
+1. Configure `failure_function` for live discovery. The scanner follows schema-qualified calls and catalog-recorded dependencies and finds literal calls it can attribute to RPCs. A detected orphan or a detected site with a dynamic code needs explicit resolution. PL/pgSQL routing can still contain paths the scan cannot see.
+2. Link triggers, unqualified helpers, or dynamic sites to operations with `failureSiteOperations`. For periodic coverage, run `traceFailuresSql` on a marked disposable database. `failureSiteOf` reads the caller from the error's `details`, and `unreachedFailures` lists discovered sites the suite did not reach. A site waiver requires a reason and becomes stale once the site is reached or removed.
+3. Keep the trigger, RLS policy, and CHECK constraint inventory in the consuming suite. `PostgresTestSession.databaseRules` and `checkConstraints` provide inventory reads. Exercise the rules through the HTTP role and tenant matrix and assert the stored result.
 
 ## Coverage
 
@@ -121,9 +125,70 @@ Use `dart test` as the runner for wire, database state, and concurrency assertio
 | Wire contracts, defaults, and errors | Use `ContractTransport` and `verify()`. The notes probe asserts the actual returned values for omitted, explicit `NULL`, and supplied arguments. The booking suite feeds only live response and error IDs into `unexercised`. |
 | Role gating, retries, stale previews, and tenant isolation | Pass real per-actor JWTs to `BehaviourDriver`. Exercise successful calls and native permission denials through the same transport. Change the quote to test rejection of a stale preview. Give two tenants the same database role, assert each can read its own slot, then assert the foreign slot stays invisible and unchanged. |
 | Direct SQL enforcement | Send a valid outer RPC body with deliberately malformed `p_with` through plain HTTP. In the desk fixture the server returns the expected database error. Malformed outer JSON exercises PostgREST’s parser. Use `package:postgres` to assert a constraint's SQLSTATE and confirm the rejected row was never stored. |
-| Contention and committed effects | Hold a row lock on an independent PostgreSQL connection. Use a second database connection to confirm both HTTP requests are waiting before releasing the lock. Assert one success and one conflict, then assert the winning reservation and its trigger-generated outbox event. |
+| Contention and committed effects | Call `PostgrestTestHarness.raceOnRow`. It holds a row lock on an independent PostgreSQL connection and uses the harness connection to confirm both HTTP requests are blocked before releasing it. Assert one success and one conflict, then assert the winning reservation and its trigger-generated outbox event. |
 | Time-driven business rules | Call the internal worker with an explicit cutoff and scoped tenant through `package:postgres`. Assert the cutoff, tenant boundary, and safe repeat. A separate scheduler test can register the job in `pg_cron` and observe execution under its configured role. |
 
 PostgREST commits each successful request by default. Seed fresh tenant and entity IDs and read fixture-scoped state through a separate SQL connection. Cast exact decimals to `text` in the assertion query or compare them in PostgreSQL. The booking race checks `20.01` both on the wire and in the committed reservation and outbox rows.
 
 Schema and exercise coverage show which declarations exist and which cases reached the wire. Assertions on values, persisted rows, and observed interleavings supply the evidence for the business rules exercised by the suite.
+
+### Disposable database and HTTP target
+
+Put the marker in the Compose or Kiri bootstrap after creating the test database. Set it only on databases the test stack owns and destroys.
+
+```sql
+COMMENT ON DATABASE booking_test IS 'pg_dart_contract:disposable';
+```
+
+The harness requires this exact database comment at startup. Typed fixture mutations, arbitrary function calls, lock acquisition, privilege probes, failure tracing, clock overrides, and response wrappers require it before writes or DDL. It is checked once per supplied PostgreSQL session. A separately opened lock connection runs its own check. The generated failure-tracing SQL also checks the comment when run directly. Live catalog capture runs in a read-only transaction and works on an unmarked database. `queryValue` uses a read-only transaction on a standalone connection. Use the guarded mutation helpers or an explicitly guarded fixture connection for setup SQL.
+
+Supply `targetHandshake` before using a harness for destructive suites. The callback receives a fresh UUID after the SQL marker check. Insert it through the supplied session, then read it back through a read-only RPC using `driver.rawCall`. Return the value from HTTP and remove the temporary row in `finally`. Startup fails if the returned value differs. This works when the database and HTTP URLs have unrelated hosts and when two databases share a host. The bootstrap call stays out of coverage when sent through `rawCall`. The [booking suite](../tool/live_booking_test.dart) checks both a matching target and a second marked database on the same PostgreSQL server.
+
+### Consumer release gates
+
+Plantera in `flutter_tree_nursery` is the first reference consumer. TradeProof follows after migrating its legacy declaration JSON and porting its remaining standalone SQL assertions to the Dart suite.
+
+| Gate | Required result |
+|---|---|
+| Schema and artifact drift | Run `dart run pg_dart_contract check` against migrated PostgreSQL and `dart run pg_dart_contract check --offline` against checked-in artifacts. Both must pass, with no drift or unwaived gaps. Live discovery must also resolve every detected orphan failure site. |
+| Wire compatibility | Run `dart run pg_dart_contract compat --base RELEASE_TAG` against the oldest client release the API still accepts. Every reported change needs a matching current waiver. Run consumer `dart analyze` and `flutter test` separately to catch Dart source changes. |
+| Live database authority | Run `dart test` against an isolated, marked PostgreSQL database and real PostgREST through the deployment proxy. Require a successful target handshake before destructive tests and an empty `unexercised` set built from live calls. Use `options: {strictRowChanges: true}` for write fixtures, send invalid input directly to PostgREST, and use `raceOnRow` on contended writes. Assert the real proxy's expected error behavior explicitly. |
+| Waiver hygiene | Commit `coverage_file` and `accepted_breaks.json`. Every waiver needs the exact reported gap or compatibility change, a human reason, and an `owner`, `review` tag, or `expires` date. CI rejects expired or obsolete waivers. |
+
+```yaml
+coverage_file: coverage.json
+require_waiver_review: true
+accepted_breaks: accepted_breaks.json
+unknown_response_enums: true
+options:
+  strictRowChanges: true
+```
+
+The coverage file keeps its `aspects` list and its `gaps` map indexed by operation and aspect. Each gap waiver holds `gap`, `reason`, and review metadata. The compatibility file names the exact value passed as `--base`. Each entry matches the exact operation and message reported by `compat`.
+
+```json
+{
+  "base": "mobile-v2.4.0",
+  "breaks": [
+    {
+      "operation": "legacy_status",
+      "message": "RPC removed or caller lost EXECUTE",
+      "reason": "The staged retirement was approved in API-214.",
+      "review": "API-214",
+      "expires": "2027-03-31"
+    }
+  ]
+}
+```
+
+Use an empty `breaks` array when there are no waivers. Expiry is inclusive through the named UTC day. Remove a compatibility waiver when its change is resolved or the oldest supported client moves to a new baseline. A target removed from the project config fails compatibility.
+
+### Consumer adoption and 1.0
+
+- **Declaration ownership.** The PostgreSQL catalog and deployed `meta.*` relations own wire shapes, enum labels, and runtime error codes. Apply a consumer-owned `contract_meta.sql` only in the disposable test bootstrap for synthetic actors and behaviour traits. Store fixture inputs and expected row deltas in Dart `FixtureSpec` and `FailureSpec` definitions. Use declaration JSON for legacy contracts or metadata that has no SQL source.
+- **Role and routing policy.** Bind the transport's `origin` when sharing an HTTP client. For a multi-schema PostgREST server, require an explicit matching profile. Keep tenant and RLS matrices in each consumer's live suite.
+- **Mobile baseline.** Enable `unknown_response_enums` for mobile-facing targets. Compatibility uses the options and snapshot at the older Git tag, so today's option cannot change the decoder already shipped to users.
+- **Fixture scale.** Use whole-schema hashes for small, isolated databases. As fixture data grows, keep strict row-change checks and use scoped SQL state projections keyed by fresh test IDs. Parallel mutable suites each need their own disposable database.
+- **Platform and release policy.** The package's live stack pins PostgreSQL 19.0 and PostgREST 16.6. Treat those versions as the tested package baseline and record each consumer's deployed stack in its gate. PostgREST 16 adopted RFC 9535 JSONPath for `jwt-role-claim-key`, with paths such as `$.roles.read`. Version 16.2 restored the old syntax as deprecated compatibility. Version 16.5 added `PGRST129` for overlong `Prefer: timezone` values on specified unpatched PostgreSQL releases. [PostgREST changelog](https://github.com/PostgREST/postgrest/blob/main/CHANGELOG.md#165---2026-10-18) and [authentication configuration](https://docs.postgrest.org/en/v16/references/auth.html#jwt-role-extraction).
+
+Keep the package on pinned Git commits in the 0.1.x series with `publish_to: none` until both consumers pass these gates and complete their migrations. Freeze the YAML keys, `meta.*` conventions, and snapshot format at 1.0.

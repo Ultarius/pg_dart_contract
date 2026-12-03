@@ -99,7 +99,7 @@ Future<void> _compat(
   if (await local.exists()) {
     final baseline = await local.readAsString();
     for (final project in selected) {
-      await _compare(project, baseline, project);
+      await _compare(project, baseline, project, base);
     }
     return;
   }
@@ -138,7 +138,7 @@ Future<void> _compat(
       'show',
       _object(revision, prefix, baselineProject.snapshot),
     ]);
-    await _compare(project, baseline, baselineProject);
+    await _compare(project, baseline, baselineProject, base);
   }
 }
 
@@ -146,6 +146,7 @@ Future<void> _compare(
   ContractProject project,
   String baseline,
   ContractProject baselineProject,
+  String base,
 ) async {
   final candidate = await project.readSaved();
   final previous = jsonDecode(baseline) as Map<String, dynamic>;
@@ -155,10 +156,7 @@ Future<void> _compare(
     project.optionsFor(candidate),
     previousOptions: baselineProject.optionsFor(previous),
   );
-  for (final issue in issues) {
-    stderr.writeln('${project.name}: $issue');
-  }
-  if (issues.isNotEmpty) {
+  if (!await project.checkCompatibility(base, issues)) {
     exitCode = 1;
   } else {
     project.artifacts(candidate);

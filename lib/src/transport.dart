@@ -27,6 +27,13 @@ class ContractTransport extends http.BaseClient {
     String basePath = '',
     Uri? origin,
     bool passThroughUnmatched = false,
+
+    /// Require the applicable PostgREST schema profile header on matched RPCs.
+    bool requireProfile = false,
+
+    /// Pass through unstructured error bodies only at these HTTP statuses.
+    /// PostgREST error objects still go through application error validation.
+    Set<int> allowedGatewayStatuses = const {},
     ContractCoverage? coverage,
 
     /// Set it for a stub that is not a [MockClient] itself, such as a client around one.
@@ -37,6 +44,8 @@ class ContractTransport extends http.BaseClient {
          basePath,
          origin,
          passThroughUnmatched,
+         requireProfile,
+         allowedGatewayStatuses,
          mock ||
              inner is MockClient ||
              inner is ContractTransport && inner._mock,
@@ -49,12 +58,24 @@ class ContractTransport extends http.BaseClient {
     String basePath,
     Uri? origin,
     this._passThroughUnmatched,
+    this._requireProfile,
+    Set<int> allowedGatewayStatuses,
     this._mock,
     this._coverage,
   ) : _rpcPath = _rpcPathFor(basePath),
-      _origin = _checkedOrigin(origin) {
+      _origin = _checkedOrigin(origin),
+      _allowedGatewayStatuses = Set.unmodifiable(allowedGatewayStatuses) {
     if (_passThroughUnmatched && _origin == null) {
       throw ArgumentError('An origin is required for passThroughUnmatched');
+    }
+    if (_allowedGatewayStatuses.any(
+      (status) => status < 400 || status >= 600,
+    )) {
+      throw ArgumentError.value(
+        allowedGatewayStatuses,
+        'allowedGatewayStatuses',
+        'Expected HTTP error statuses (400–599)',
+      );
     }
   }
 
@@ -63,6 +84,8 @@ class ContractTransport extends http.BaseClient {
   final List<String> _rpcPath;
   final String? _origin;
   final bool _passThroughUnmatched;
+  final bool _requireProfile;
+  final Set<int> _allowedGatewayStatuses;
   final bool _mock;
   final ContractCoverage? _coverage;
   final _violations = <FormatException>[];
@@ -127,7 +150,8 @@ class ContractTransport extends http.BaseClient {
         ? 'Accept-Profile'
         : 'Content-Profile';
     final profile = request.headers[profileHeader];
-    if (profile != null && profile.trim() != _contract.options.schema) {
+    if ((profile != null || _requireProfile) &&
+        profile?.trim() != _contract.options.schema) {
       throw FormatException(
         '$rpc $profileHeader must select ${_contract.options.schema}',
       );
@@ -162,13 +186,22 @@ class ContractTransport extends http.BaseClient {
     final response = await _inner.send(request);
     if (response.statusCode >= 400 && response.statusCode < 600) {
       final bytes = await response.stream.toBytes();
-      final error = _contract.validateError(
-        rpc,
-        body,
-        response.statusCode,
-        _jsonOrNull(bytes),
-      );
-      if (error != null) _record(error);
+      final errorBody = _jsonOrNull(bytes);
+      if (errorBody case {'code': final String code, 'message': String()}
+          when code.trim().isNotEmpty) {
+        final error = _contract.validateError(
+          rpc,
+          body,
+          response.statusCode,
+          errorBody,
+        );
+        if (error != null) _record(error);
+      } else if (!_allowedGatewayStatuses.contains(response.statusCode)) {
+        throw FormatException(
+          '$rpc returned HTTP ${response.statusCode} without a PostgREST error body '
+          '(expected JSON with string code and message)',
+        );
+      }
       return _copy(response, request, bytes);
     }
     if (response.statusCode < 200 ||
@@ -285,6 +318,8 @@ class ContractMockTransport extends ContractTransport {
     Future<http.Response> Function(http.Request) respond, {
     String basePath = '',
     Uri? origin,
+    bool requireProfile = false,
+    Set<int> allowedGatewayStatuses = const {},
     ContractCoverage? coverage,
   }) : super._(
          contract,
@@ -292,6 +327,8 @@ class ContractMockTransport extends ContractTransport {
          basePath,
          origin,
          false,
+         requireProfile,
+         allowedGatewayStatuses,
          true,
          coverage,
        );

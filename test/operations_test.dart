@@ -674,7 +674,6 @@ void main() {
         final transport = await answer(status, hint);
         expect(transport.violations.single.message, contains(message));
       }
-      (await refuse(502, {'error': 'no upstream'})).verify();
     });
 
     test('that declares nothing is only checked for its status', () async {
@@ -689,9 +688,58 @@ void main() {
       );
     });
 
-    test('by a proxy is not an error of the database', () async {
-      (await refuse(429, {'error': 'slow down'})).verify();
-    });
+    test(
+      'requires an opt-in to forward non-PostgREST gateway errors',
+      () async {
+        final contract = DbContract.fromJson(encodeSnapshot(_desk()), _options);
+        final uri = Uri.parse('http://desk.test/rpc/act');
+        Future<void> check(
+          int status,
+          String body, {
+          bool allowed = false,
+          String? violation,
+        }) async {
+          final transport = ContractMockTransport(
+            contract,
+            (_) async => http.Response(body, status),
+            allowedGatewayStatuses: allowed ? {status} : {},
+          );
+          addTearDown(transport.close);
+          final outcome = transport.post(uri, body: jsonEncode(booking));
+          if (violation == null) {
+            final response = await outcome;
+            expect(response.statusCode, status);
+            expect(response.body, body);
+            transport.verify();
+          } else {
+            await expectLater(outcome, throwsFormatException);
+            expect(transport.violations.single.message, contains(violation));
+            expect(transport.verify, throwsStateError);
+          }
+          expect(transport.mockExercised, isEmpty);
+        }
+
+        for (final (status, body) in [
+          (502, 'Bad Gateway'),
+          (404, '{"code": 404, "message": "Wrong route"}'),
+          (429, '{"error": "Slow down"}'),
+          (503, ''),
+        ]) {
+          await check(
+            status,
+            body,
+            violation: 'HTTP $status without a PostgREST error body',
+          );
+          await check(status, body, allowed: true);
+        }
+        await check(
+          502,
+          jsonEncode(error('undeclared')),
+          allowed: true,
+          violation: 'undeclared error',
+        );
+      },
+    );
 
     test('lists what a live test has to exercise', () {
       expect(

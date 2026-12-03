@@ -26,11 +26,11 @@ void main() {
   late pg.Connection db;
   late PostgresTestSession session;
 
-  Future<pg.Connection> open() => pg.Connection.open(
+  Future<pg.Connection> open({String database = 'notes'}) => pg.Connection.open(
     pg.Endpoint(
       host: '127.0.0.1',
       port: address.port,
-      database: 'notes',
+      database: database,
       username: 'postgres',
       password: _environment('CONTRACT_TEST_DB_PASSWORD'),
     ),
@@ -39,7 +39,13 @@ void main() {
 
   setUpAll(() async {
     db = await open();
-    session = PostgresTestSession(db);
+    try {
+      session = PostgresTestSession(db);
+      await session.requireDisposable();
+    } catch (_) {
+      await db.close();
+      rethrow;
+    }
     await db.execute('''
 create schema helper;
 create role helper_reader nologin;
@@ -563,10 +569,83 @@ snapshot: contract.json
         0,
       );
       expect(
-        await fixture.queryValue(
+        (await db.execute(
           'insert into helper.reset_root default values returning id',
-        ),
+        )).single.single,
         1,
+      );
+    },
+  );
+
+  test(
+    'unmarked databases permit discovery and refuse mutating helpers',
+    () async {
+      final unmarked = await open(database: 'postgres');
+      addTearDown(unmarked.close);
+      final fixture = PostgresTestSession(
+        unmarked,
+        snapshot: {
+          'tables': {'public.missing': {}},
+        },
+      );
+      expect(await fixture.queryValue('select current_database()'), 'postgres');
+      expect(await fixture.relationExists('public.missing'), isFalse);
+      final markerRequired = throwsA(
+        isStateError.having(
+          (error) => error.message,
+          'message',
+          contains('disposable'),
+        ),
+      );
+      for (final mutate in [
+        fixture.truncateTrackedTables,
+        () => fixture.insert('public.missing', {'id': 1}),
+        () => fixture.update(
+          'public.missing',
+          where: {'id': 1},
+          values: {'id': 2},
+        ),
+        () => fixture.analyzeRelation('public.missing'),
+        () => fixture.traceFailures('public.missing'),
+        () => fixture.clock('public.missing'),
+        () => fixture.call('public.missing'),
+        () => fixture.rpc('public.missing', [], headers: {}),
+        () => DisposableJsonResponder.create(
+          unmarked,
+          original: 'public.missing',
+          role: 'postgres',
+        ),
+        () => PostgresPrivilegeAudit(unmarked)
+            .probeAs('postgres', (_) async => fail('The probe must not run')),
+        () => unmarked.runTx(
+          (tx) => PostgresTestSession(tx).lockRow('public.missing', {'id': 1}),
+        ),
+      ]) {
+        await expectLater(mutate(), markerRequired);
+      }
+      await expectLater(
+        fixture.queryValue('create table public.marker_guard_probe (id int)'),
+        throwsA(
+          isA<pg.ServerException>().having(
+            (error) => error.code,
+            'SQLSTATE',
+            '25006',
+          ),
+        ),
+      );
+      await expectLater(
+        unmarked.execute(traceFailuresSql('public.missing')),
+        throwsA(
+          isA<pg.ServerException>().having(
+            (error) => error.message,
+            'message',
+            contains('disposable'),
+          ),
+        ),
+      );
+      expect(
+        await fixture.relationExists('public.marker_guard_probe'),
+        isFalse,
       );
     },
   );

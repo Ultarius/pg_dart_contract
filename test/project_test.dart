@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'package:pg_dart_contract/pg_dart_contract.dart';
 
 import 'package:pg_dart_contract/project.dart';
+import 'package:pg_dart_contract/src/waivers.dart';
 import 'package:test/test.dart';
 
 import 'support.dart';
@@ -20,6 +21,7 @@ void main() {
 api_schema: example
 caller_role: visitor
 coverage_file: reviewed.json
+require_waiver_review: true
 ''', configPath: '${directory.path}/pg_dart_contract.yaml').single;
       final snapshot = contract({'type': 'string'})
         ..['actors'] = ['anonymous']
@@ -29,25 +31,132 @@ coverage_file: reviewed.json
       expect(await project.file(project.snapshot).exists(), isFalse);
       final gap = contractGaps(snapshot, project.options)['status']!['traits']!;
       final waiver = project.file('reviewed.json');
-      await waiver.writeAsString(
-        encodeSnapshot({
-          'aspects': ['errors', 'input', 'output', 'scenarios', 'traits'],
-          'gaps': {
-            'status': {
-              'traits': {
-                'gap': gap,
-                'reason': 'Covered through the shared login fixture.',
+      Future<void> writeWaiver(Map<String, Object?> review) async {
+        await waiver.writeAsString(
+          encodeSnapshot({
+            'aspects': ['errors', 'input', 'output', 'scenarios', 'traits'],
+            'gaps': {
+              'status': {
+                'traits': {
+                  'gap': gap,
+                  'reason': 'Covered through the shared login fixture.',
+                  ...review,
+                },
               },
             },
-          },
-        }),
-      );
+          }),
+        );
+      }
+
+      await writeWaiver({});
+      expect(await project.sync(artifacts, update: true), isFalse);
+      await writeWaiver({'owner': 'test-team', 'expires': '2000-01-01'});
+      expect(await project.sync(artifacts, update: true), isFalse);
+      for (final invalid in [
+        '2026-02-29',
+        '2026-2-01',
+        '12/31/2099',
+        '2099-12-31T00:00:00Z',
+        20991231,
+        null,
+      ]) {
+        await writeWaiver({'owner': 'test-team', 'expires': invalid});
+        expect(
+          await project.sync(artifacts, update: true),
+          isFalse,
+          reason: 'Rejected expiry $invalid',
+        );
+      }
+      await writeWaiver({'review': 'OPS-83'});
       expect(await project.sync(artifacts, update: true), isTrue);
       expect(await project.sync(artifacts, update: false), isTrue);
       await waiver.writeAsString(
         (await waiver.readAsString()).replaceFirst(gap, 'A stale gap'),
       );
       expect(await project.sync(artifacts, update: true), isFalse);
+    },
+  );
+
+  test('waiver expiry includes the named UTC day across offsets', () {
+    const waiver = {'reason': 'Reviewed.', 'expires': '2028-02-29'};
+    expect(
+      waiverReviewProblem(waiver, DateTime.parse('2028-03-01T09:59:59+10:00')),
+      isNull,
+    );
+    expect(
+      waiverReviewProblem(waiver, DateTime.parse('2028-02-29T16:00:00-08:00')),
+      'expired on 2028-02-29',
+    );
+  });
+
+  test(
+    'compat requires an exact waiver and rejects expired or obsolete waivers',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'contract-break-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final config = File('${directory.path}/pg_dart_contract.yaml');
+      await config.writeAsString('''
+api_schema: example
+caller_role: visitor
+snapshot: current.json
+accepted_breaks: accepted_breaks.json
+''');
+      Map<String, dynamic> snapshot(String type) =>
+          contract({'type': type})
+            ..['operationErrors'] = {'status': <String>[]};
+      final previous = snapshot('string');
+      final current = snapshot('boolean');
+      final baseline = File('${directory.path}/release.json');
+      final candidate = File('${directory.path}/current.json');
+      await baseline.writeAsString(encodeSnapshot(previous));
+      await candidate.writeAsString(encodeSnapshot(current));
+      final project = (await ContractProject.load(config.path)).single;
+      final issues = contractCompatibility(previous, current, options);
+      final issue = issues.single;
+      final waiver = File('${directory.path}/accepted_breaks.json');
+      Future<void> writeWaivers(List<Map<String, Object?>> breaks) async {
+        await waiver.writeAsString(
+          encodeSnapshot({'base': 'release.json', 'breaks': breaks}),
+        );
+      }
+
+      final packages = (await Isolate.packageConfig)!.toFilePath();
+      Future<ProcessResult> compat() =>
+          Process.run(Platform.resolvedExecutable, [
+            '--packages=$packages',
+            File('bin/pg_dart_contract.dart').absolute.path,
+            'compat',
+            '--base',
+            'release.json',
+          ], workingDirectory: directory.path);
+
+      final entry = {
+        'operation': issue.operation,
+        'message': issue.message,
+        'reason': 'Supported during an approved migration.',
+        'owner': 'mobile-team',
+      };
+      await writeWaivers([]);
+      expect(await project.checkCompatibility('release.json', issues), isFalse);
+      await writeWaivers([
+        {...entry, 'expires': '2000-01-01'},
+      ]);
+      expect(await project.checkCompatibility('release.json', issues), isFalse);
+      await writeWaivers([
+        {...entry, 'message': 'Different issue'},
+      ]);
+      expect(await project.checkCompatibility('release.json', issues), isFalse);
+      await writeWaivers([entry]);
+      final result = await compat();
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      expect(result.stdout, contains('waived $issue'));
+      expect(await project.checkCompatibility('release.json', []), isFalse);
+      await expectLater(
+        project.checkCompatibility('different-release.json', issues),
+        throwsFormatException,
+      );
     },
   );
 

@@ -56,6 +56,10 @@ Future<void> _check(_Stack stack, Directory temp) async {
     "create role authenticator login noinherit password '${stack.apiPassword}'",
   );
   await stack.sql('postgres', 'create database notes');
+  await stack.sql(
+    'postgres',
+    "comment on database notes is 'pg_dart_contract:disposable'",
+  );
   await stack.sql('notes', await _fixture('setup.sql'));
 
   final metadata = _json(
@@ -73,6 +77,11 @@ Future<void> _check(_Stack stack, Directory temp) async {
 
   await _checkAdapters(stack);
   await stack.sql('notes', await _fixture('setup.sql', 'booking'));
+  await stack.sql('postgres', 'create database notes_other template notes');
+  await stack.sql(
+    'postgres',
+    "comment on database notes_other is 'pg_dart_contract:disposable'",
+  );
   await stack.compose(['up', '-d', '--wait', 'api']);
   final address = await stack.compose(['port', 'api', '3000']);
   final probe = File('${temp.path}/probe.dart');

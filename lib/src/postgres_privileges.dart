@@ -67,11 +67,14 @@ final class PostgresPrivilegeAudit {
   Future<void> probeAs(
     String role,
     Future<void> Function(RoleProbe probe) operation,
-  ) => db.runTx((tx) async {
-    await tx.execute('set local role ${_name(role)}');
-    await operation(RoleProbe._(tx));
-    await tx.rollback();
-  });
+  ) async {
+    await PostgresTestSession(db).requireDisposable();
+    await db.runTx((tx) async {
+      await tx.execute('set local role ${_name(role)}');
+      await operation(RoleProbe._(tx));
+      await tx.rollback();
+    });
+  }
 }
 
 /// Operations used by [PostgresPrivilegeAudit.probeAs].
@@ -104,7 +107,7 @@ final class RoleProbe {
   }
 
   Future<void> call(String function, List<Object?> args) async {
-    await PostgresTestSession(_tx).call(function, args);
+    await PostgresTestSession(_tx)._call(function, args);
   }
 
   Future<void> createTable(String table) async {

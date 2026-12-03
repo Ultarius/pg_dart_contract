@@ -307,6 +307,7 @@ void main() {
       }),
       origin: origin,
       basePath: '/rest/v1',
+      requireProfile: true,
     );
     addTearDown(client.close);
     await expectLater(
@@ -321,12 +322,23 @@ void main() {
       client.get(rpc, headers: {'Accept-Profile': 'other'}),
       throwsFormatException,
     );
+    await expectLater(client.post(rpc, body: '{}'), throwsFormatException);
+    await expectLater(client.get(rpc), throwsFormatException);
     await expectLater(
-      client.get(rpc.replace(query: 'p-class=x&p-class=y')),
+      client.get(
+        rpc.replace(query: 'p-class=x&p-class=y'),
+        headers: {'Accept-Profile': 'example'},
+      ),
       throwsFormatException,
     );
     await expectLater(
-      client.get(rpc, headers: {'Accept': 'application/vnd.pgrst.object+json'}),
+      client.get(
+        rpc,
+        headers: {
+          'Accept-Profile': 'example',
+          'Accept': 'application/vnd.pgrst.object+json',
+        },
+      ),
       throwsFormatException,
     );
     expect(calls, 0);

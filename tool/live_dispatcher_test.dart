@@ -6,6 +6,48 @@ import 'package:pg_dart_contract/pg_dart_contract.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('an HTTP gateway failure needs an explicit status allowance', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      await request.drain<void>();
+      request.response
+        ..statusCode = 502
+        ..headers.contentType = ContentType.text
+        ..write('Bad Gateway');
+      await request.response.close();
+    });
+    final origin = Uri.parse('http://127.0.0.1:${server.port}');
+    final desk = DbContract.fromJson(
+      encodeSnapshot({..._fixture('snapshot'), ..._fixture('responses')}),
+      ContractOptions.fromJson(_fixture('options')),
+    );
+    Future<http.Response> send(ContractTransport transport) => transport.post(
+      origin.resolve('/rpc/act'),
+      headers: {
+        'Content-Profile': 'desk_api',
+        'Content-Type': 'application/json',
+      },
+      body: jsonEncode({'p_do': 'close_desk', 'p_with': <String, Object>{}}),
+    );
+    final strict = ContractTransport(desk, http.Client(), origin: origin);
+    final permitted = ContractTransport(
+      desk,
+      http.Client(),
+      origin: origin,
+      allowedGatewayStatuses: {502},
+    );
+    addTearDown(strict.close);
+    addTearDown(permitted.close);
+    await expectLater(send(strict), throwsFormatException);
+    expect(strict.verify, throwsStateError);
+    final response = await send(permitted);
+    expect(response.statusCode, 502);
+    expect(response.body, 'Bad Gateway');
+    expect(permitted.exercised, isEmpty);
+    permitted.verify();
+  });
+
   test(
     'the desk dispatcher enforces its published input through raw HTTP',
     () async {
@@ -15,12 +57,9 @@ void main() {
               'Run the live fixture with dart run tool/check_live.dart',
             )),
       );
-      Map<String, dynamic> fixture(String file) =>
-          jsonDecode(File('test/fixtures/desk/$file.json').readAsStringSync())
-              as Map<String, dynamic>;
       final contract = DbContract.fromJson(
-        encodeSnapshot({...fixture('snapshot'), ...fixture('responses')}),
-        ContractOptions.fromJson(fixture('options')),
+        encodeSnapshot({..._fixture('snapshot'), ..._fixture('responses')}),
+        ContractOptions.fromJson(_fixture('options')),
       );
       const valid = {
         'version': 'v1',
@@ -94,3 +133,7 @@ void main() {
     },
   );
 }
+
+Map<String, dynamic> _fixture(String file) =>
+    jsonDecode(File('test/fixtures/desk/$file.json').readAsStringSync())
+        as Map<String, dynamic>;
