@@ -10,6 +10,48 @@ import 'support.dart';
 
 void main() {
   test(
+    'coverage files require reviewed waivers before artifacts are written',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'contract-waiver-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final project = ContractProject.parse('''
+api_schema: example
+caller_role: visitor
+coverage_file: reviewed.json
+''', configPath: '${directory.path}/pg_dart_contract.yaml').single;
+      final snapshot = contract({'type': 'string'})
+        ..['actors'] = ['anonymous']
+        ..['operationErrors'] = {'status': <String>[]};
+      final artifacts = project.artifacts(snapshot);
+      expect(await project.sync(artifacts, update: true), isFalse);
+      expect(await project.file(project.snapshot).exists(), isFalse);
+      final gap = contractGaps(snapshot, project.options)['status']!['traits']!;
+      final waiver = project.file('reviewed.json');
+      await waiver.writeAsString(
+        encodeSnapshot({
+          'aspects': ['errors', 'input', 'output', 'scenarios', 'traits'],
+          'gaps': {
+            'status': {
+              'traits': {
+                'gap': gap,
+                'reason': 'Covered through the shared login fixture.',
+              },
+            },
+          },
+        }),
+      );
+      expect(await project.sync(artifacts, update: true), isTrue);
+      expect(await project.sync(artifacts, update: false), isTrue);
+      await waiver.writeAsString(
+        (await waiver.readAsString()).replaceFirst(gap, 'A stale gap'),
+      );
+      expect(await project.sync(artifacts, update: true), isFalse);
+    },
+  );
+
+  test(
     'compat checks targets removed from the current configuration',
     () async {
       final directory = await Directory.systemTemp.createTemp(

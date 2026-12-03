@@ -137,7 +137,11 @@ Map<String, int> readErrors(Json contract, ContractOptions options) {
   }
   final operations = readOperations(contract, options);
   final ids = {for (final operation in operations) operation.id};
-  for (final id in ((contract['operationErrors'] as Json?) ?? const {}).keys) {
+  for (final MapEntry(key: id, :value)
+      in ((contract['operationErrors'] as Json?) ?? const {}).entries) {
+    if (value is! List || value.any((code) => code is! String)) {
+      throw FormatException('Expected an error list for $id');
+    }
     if (id != '*' && !ids.contains(id)) {
       throw FormatException('Errors are declared for an unknown operation $id');
     }

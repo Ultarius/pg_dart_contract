@@ -83,7 +83,18 @@ final class ContractProject {
   String get rpcArtifact =>
       path.join(outputDirectory, '${outputPrefix}_contract.g.dart');
   String get tablesArtifact =>
+      _config['tables_output'] as String? ??
       path.join(outputDirectory, '${outputPrefix}_tables.g.dart');
+  String? get readsArtifact => _config['test_reads_output'] as String?;
+  String? get coverageFile => _config['coverage_file'] as String?;
+
+  Iterable<String> get artifactPaths => [
+    snapshot,
+    rpcArtifact,
+    tablesArtifact,
+    ?readsArtifact,
+    ?coverageFile,
+  ];
   final ContractOptions options;
   final _Json _config;
 
@@ -143,18 +154,18 @@ final class ContractProject {
     final canonical = jsonDecode(json) as _Json;
     DbContract.fromJson(json, options);
     final gaps = contractGaps(canonical, options);
-    if (gaps.isNotEmpty) {
+    if (coverageFile == null && gaps.isNotEmpty) {
       throw FormatException('Contract gaps for $name\n${encodeSnapshot(gaps)}');
     }
     final rpc = rpcArtifact;
     final tables = tablesArtifact;
-    if ([
-      rpc,
-      tables,
-    ].any((name) => path.equals(file(name).path, file(snapshot).path))) {
-      throw FormatException(
-        'The snapshot for $name overlaps a generated Dart file',
-      );
+    final paths = <String>[];
+    for (final artifact in artifactPaths) {
+      final destination = file(artifact).path;
+      if (paths.any((existing) => path.equals(existing, destination))) {
+        throw FormatException('Multiple artifacts use $destination');
+      }
+      paths.add(destination);
     }
     final compiled = compileDartContract(
       canonical,
@@ -164,26 +175,61 @@ final class ContractProject {
     final formatter = DartFormatter(
       languageVersion: DartFormatter.latestLanguageVersion,
     );
-    return {
+    String dart(String source, String output) => _config['format_dart'] == false
+        ? source
+        : formatter.format(source, uri: file(output).uri);
+    final artifacts = {
       snapshot: json,
-      rpc: formatter.format(compiled.source, uri: file(rpc).uri),
+      rpc: dart(compiled.source, rpc),
       if ((contract['tables'] as Map?)?.isNotEmpty ?? false)
-        tables: formatter.format(
+        tables: dart(
           generateDartTables(
             canonical,
             options,
             responseEnums: compiled.responseEnums,
             responseEnumImport: path.basename(rpc),
           ),
-          uri: file(tables).uri,
+          tables,
         ),
     };
+    if (readsArtifact case final output?) {
+      artifacts[output] = dart(
+        generateDartTestReads(canonical, options),
+        output,
+      );
+    }
+    return artifacts;
+  }
+
+  /// Applies the configured reviewed gap policy without syncing generated Dart.
+  Future<bool> checkCoverage(
+    Map<String, dynamic> contract, {
+    required bool update,
+  }) async {
+    final location = coverageFile;
+    if (location == null) return true;
+    final target = file(location);
+    if (update) await target.parent.create(recursive: true);
+    return syncCoverageFile(
+      target,
+      contractGaps(contract, optionsFor(contract)),
+      update: update,
+      reviewedOnly: true,
+      aspects: const {'input', 'output', 'errors', 'traits', 'scenarios'},
+    );
   }
 
   Future<bool> sync(
     Map<String, String> artifacts, {
     required bool update,
   }) async {
+    if (coverageFile != null &&
+        !await checkCoverage(
+          jsonDecode(artifacts[snapshot]!) as _Json,
+          update: update,
+        )) {
+      return false;
+    }
     var match = true;
     for (final MapEntry(key: name, value: content) in artifacts.entries) {
       final target = file(name);

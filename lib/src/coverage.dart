@@ -137,6 +137,7 @@ Future<bool> syncCoverageFile(
   Map<String, Map<String, String>> gaps, {
   required bool update,
   Set<String> aspects = const {'input', 'output'},
+  bool reviewedOnly = false,
 }) async {
   final saved = await file.exists()
       ? jsonDecode(await file.readAsString()) as Json
@@ -165,7 +166,7 @@ Future<bool> syncCoverageFile(
       final waived = allowed[entry.key]?[aspect.key];
       final issue = aspect.value;
       final isFresh = fresh.contains(aspect.key);
-      if (!isFresh && waived == null) {
+      if ((reviewedOnly || !isFresh) && waived == null) {
         missing.add('${entry.key} ${aspect.key}: $issue');
         continue;
       }

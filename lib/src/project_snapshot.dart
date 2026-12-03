@@ -26,7 +26,10 @@ Future<Json> readProjectSnapshot(
   final excluded = (config['exclude_tables'] as List?)?.cast<String>() ?? [];
   final meta = config['meta_schema'] as String? ?? 'meta';
   await _checkSchemas(session, [options.schema, ...tableSchemas]);
-  final tables = await _tables(session, tableSchemas, excluded);
+  final tables = {
+    ...await _tables(session, tableSchemas, excluded),
+    ...((config['tables'] as List?) ?? const []).cast<String>(),
+  }.toList()..sort();
   final metadata = await _relations(session, meta);
   final explicitErrors = config['errors'] as String?;
   final errors =
@@ -56,6 +59,7 @@ Future<Json> readProjectSnapshot(
             '$meta.actions',
             errors: columns.contains('errors') ? 'errors' : null,
             traits: columns.contains('traits') ? 'traits' : null,
+            handler: columns.contains('handler') ? 'handler' : null,
           ),
         ),
       ),
@@ -70,6 +74,24 @@ Future<Json> readProjectSnapshot(
       await query(traitSnapshotSql('$meta.traits')),
     if (metadata.containsKey('actors'))
       await query(actorSnapshotSql('$meta.actors')),
+    if (metadata.containsKey('roles'))
+      await query(actorSnapshotSql('$meta.roles', section: 'databaseRoles')),
+    for (final (table, section, key, value) in const [
+      ('schemas', 'schemas', 'name', 'schema'),
+      ('responses', 'responses', 'operation', 'schema_name'),
+      ('operation_errors', 'operationErrors', 'operation', 'errors'),
+      ('enforced_responses', 'enforcedResponses', 'operation', 'schema'),
+      ('test_reads', 'testReads', 'name', 'columns'),
+    ])
+      if (metadata.containsKey(table))
+        await query(
+          metadataSnapshotSql(
+            '$meta.$table',
+            section: section,
+            key: key,
+            value: value,
+          ),
+        ),
     declarations,
   ];
   final snapshot = mergeSnapshot(sections);
@@ -159,7 +181,10 @@ Future<Map<String, Set<String>>> _relations(
     select c.relname, array(select a.attname::text from pg_catalog.pg_attribute a
       where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped)
     from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-    where n.nspname = $1 and c.relname in ('errors','actions','nodes','traits','actors')
+    where n.nspname = $1 and c.relname in (
+      'errors', 'actions', 'nodes', 'traits', 'actors', 'schemas', 'responses',
+      'operation_errors', 'enforced_responses', 'test_reads', 'roles'
+    )
       and c.relkind in ('r', 'p', 'v', 'm', 'f')
   ''',
     parameters: [schema],

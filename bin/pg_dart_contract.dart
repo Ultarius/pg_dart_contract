@@ -49,11 +49,7 @@ Future<void> main(List<String> arguments) async {
     final plans = <ContractProject, Map<String, String>>{};
     final destinations = <String>{};
     for (final project in configured) {
-      for (final name in [
-        project.snapshot,
-        project.rpcArtifact,
-        project.tablesArtifact,
-      ]) {
+      for (final name in project.artifactPaths) {
         final destination = project.file(name).path;
         if (!destinations.add(destination)) {
           throw FormatException('Multiple artifacts use $destination');
@@ -73,7 +69,10 @@ Future<void> main(List<String> arguments) async {
     }
     for (final MapEntry(key: project, value: artifacts) in plans.entries) {
       if (await project.sync(artifacts, update: update)) {
-        stdout.writeln('${project.name}: zero contract gaps');
+        final result = project.coverageFile == null
+            ? 'zero contract gaps'
+            : 'coverage checked';
+        stdout.writeln('${project.name}: $result');
       } else {
         exitCode = 1;
       }
@@ -163,6 +162,7 @@ Future<void> _compare(
     exitCode = 1;
   } else {
     project.artifacts(candidate);
+    if (!await project.checkCoverage(candidate, update: false)) exitCode = 1;
   }
 }
 

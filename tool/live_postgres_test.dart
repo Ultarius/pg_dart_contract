@@ -69,6 +69,80 @@ grant select (code) on helper.parts to helper_reader;
   });
   setUp(() => db.execute('truncate helper.parts'));
 
+  test('publishes SQL response envelopes and preserves operation error lists', () async {
+    await db.execute(r'''
+      create schema helper_publish;
+      create schema helper_publish_meta;
+      grant usage on schema helper_publish to helper_reader;
+      create function helper_publish.status() returns jsonb language sql stable as $$
+        select '{"ok":true}'::jsonb
+      $$;
+      create function helper_publish.submit(p_action text, p_input jsonb)
+      returns jsonb language sql stable as $$ select '{"ok":true}'::jsonb $$;
+      create table helper_publish_meta.schemas (name text, schema jsonb);
+      insert into helper_publish_meta.schemas values ('Envelope',
+        '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}');
+      create view helper_publish_meta.responses as
+        select * from (values ('status', 'Envelope'), ('submit.run', 'Envelope')) v(operation, schema_name);
+      create view helper_publish_meta.actions as
+        select 'run'::text as action, '{"type":"object","additionalProperties":false}'::jsonb as schema;
+      create view helper_publish_meta.errors as select 'gone'::text as code, 404 as http_status;
+      create view helper_publish_meta.operation_errors as
+        select * from (values ('*', array['gone']), ('status', array[]::text[]),
+          ('submit.run', array[]::text[])) v(operation, errors);
+    ''', queryMode: pg.QueryMode.simple);
+    addTearDown(
+      () => db.execute(
+        'drop schema helper_publish cascade; drop schema helper_publish_meta cascade',
+        queryMode: pg.QueryMode.simple,
+      ),
+    );
+    final project = ContractProject.parse('''
+api_schema: helper_publish
+caller_role: helper_reader
+meta_schema: helper_publish_meta
+options:
+  dispatcher: {rpc: submit, key: p_action, input: p_input, inputClass: PublishAction}
+''', configPath: 'pg_dart_contract.yaml').single;
+    final url = Uri(
+      scheme: 'postgresql',
+      userInfo:
+          'postgres:${Uri.encodeComponent(_environment('CONTRACT_TEST_DB_PASSWORD'))}',
+      host: '127.0.0.1',
+      port: address.port,
+      path: '/notes',
+      queryParameters: {'sslmode': 'disable'},
+    ).toString();
+    final snapshot = await project.readLive(url);
+    expect(snapshot['responses'], {
+      'status': 'Envelope',
+      'submit.run': 'Envelope',
+    });
+    expect(snapshot['operationErrors'], {
+      '*': ['gone'],
+      'status': [],
+      'submit.run': [],
+    });
+    expect(
+      readOperations(
+        snapshot,
+        project.options,
+      ).map((operation) => operation.errors),
+      [[], []],
+    );
+    expect(
+      project.artifacts(snapshot)[project.rpcArtifact],
+      contains('class Envelope'),
+    );
+    await db.execute(
+      'insert into helper_publish_meta.schemas select * from helper_publish_meta.schemas',
+    );
+    await expectLater(
+      project.readLive(url),
+      throwsA(isA<pg.ServerException>()),
+    );
+  });
+
   test('the project runner discovers typed responses, tables and helper errors', () async {
     await db.execute(r'''
       create schema helper_cli;

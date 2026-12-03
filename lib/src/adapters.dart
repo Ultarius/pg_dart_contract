@@ -7,6 +7,7 @@ final class ActionSource {
     String this.schema = 'schema',
     this.errors,
     this.traits,
+    this.handler,
   }) : function = null;
 
   /// A function that returns the schema of an action, for each [key] in [relation].
@@ -16,6 +17,7 @@ final class ActionSource {
     this.key = 'action',
     this.errors,
     this.traits,
+    this.handler,
   }) : schema = null;
 
   final String relation;
@@ -28,6 +30,9 @@ final class ActionSource {
 
   /// A JSON column with the traits of an action.
   final String? traits;
+
+  /// The function that implements the action, when the catalog publishes it.
+  final String? handler;
 }
 
 /// Reads [source] into a snapshot section. Any other source can supply the same shape,
@@ -40,6 +45,7 @@ String actionSnapshotSql(ActionSource source, {String section = 'actions'}) {
   final extra = [
     if (source.errors case final name?) _optional('errors', name),
     if (source.traits case final name?) _optional('traits', name),
+    if (source.handler case final name?) _optional('handler', name),
   ].join();
   // The unique aggregate refuses an action that is published twice.
   return '''
@@ -134,6 +140,19 @@ select jsonb_build_object('errors', coalesce(
 from ${_qualified(relation)};
 ''';
 
+/// Reads a named map of declarations, rejecting duplicate keys.
+String metadataSnapshotSql(
+  String relation, {
+  required String section,
+  required String key,
+  required String value,
+}) =>
+    '''
+select jsonb_build_object(${sqlLiteral(section)}, coalesce(
+  jsonb_object_agg_unique(${_name(key)}, ${_name(value)}), '{}'))
+from ${_qualified(relation)};
+''';
+
 /// Reads a table or view with `operation` and `traits` columns.
 String traitSnapshotSql(String relation) =>
     '''
@@ -142,9 +161,9 @@ from ${_qualified(relation)};
 ''';
 
 /// Reads the names in a table or view with a `name` column.
-String actorSnapshotSql(String relation) =>
+String actorSnapshotSql(String relation, {String section = 'actors'}) =>
     '''
-select jsonb_build_object('actors', coalesce(jsonb_agg(name order by name), '[]'))
+select jsonb_build_object(${sqlLiteral(section)}, coalesce(jsonb_agg(name order by name), '[]'))
 from ${_qualified(relation)};
 ''';
 
