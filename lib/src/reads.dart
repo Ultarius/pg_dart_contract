@@ -66,7 +66,7 @@ final class $reader {
       from $schema.${_sqlIdentifier(view)}
     ''');
     if (rows.length != 1) {
-      throw StateError('Expected one ${_escapeDart(view)} row, got \${rows.length}.');
+      throw StateError('Expected one ${dartStringContent(view)} row, got \${rows.length}.');
     }
     final row = rows.single.toColumnMap();
     return $type(""");
@@ -115,9 +115,4 @@ final class _Column {
 }
 
 String _sqlIdentifier(String value) =>
-    _escapeDart('"${value.replaceAll('"', '""')}"');
-
-String _escapeDart(String value) => value
-    .replaceAll(r'\', r'\\')
-    .replaceAll("'", r"\'")
-    .replaceAll(r'$', r'\$');
+    dartStringContent('"${value.replaceAll('"', '""')}"');

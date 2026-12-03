@@ -369,8 +369,8 @@ Future<void> _addErrors(
     await PostgresTestSession(db).queryValue(failureSitesSql(function)),
   ) as List;
   final failureSites = sites.cast<Json>();
-  final rows = await db.execute(r'''
-    select n.nspname || '.' || p.proname, p.prosrc,
+  final rows = await db.execute('''
+    select n.nspname || '.' || p.proname, source.body,
        array(select target_ns.nspname || '.' || target.proname
          from pg_depend d join pg_proc target on target.oid = d.refobjid
          join pg_namespace target_ns on target_ns.oid = target.pronamespace
@@ -378,6 +378,7 @@ Future<void> _addErrors(
            and d.refclassid = 'pg_proc'::regclass), l.lanname
     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
       join pg_language l on l.oid = p.prolang
+      cross join lateral (${maskedRoutineBodySql()}) source
     where l.lanname in ('sql','plpgsql') and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
     order by 1, p.oid
   ''');
@@ -390,15 +391,12 @@ Future<void> _addErrors(
     r'\b([a-z_][a-z0-9_$]*)\s*\.\s*([a-z_][a-z0-9_$]*)\s*\(',
     caseSensitive: false,
   );
-  final commentsAndStrings = RegExp(
-    r'''--[^\r\n]*|/\*[\s\S]*?\*/|[Ee]'(?:''|\\.|[^'\\])*'|'(?:''|[^'])*'|\$([a-zA-Z_][a-zA-Z_0-9]*|)\$[\s\S]*?\$\1\$''',
-  );
   final execute = RegExp(r'\bexecute\b', caseSensitive: false);
   for (final row in rows) {
     final routine = row[0] as String;
     final callees = edges.putIfAbsent(routine, () => {});
     callees.addAll((row[2] as List).cast<String>());
-    final source = (row[1] as String).replaceAll(commentsAndStrings, ' ');
+    final source = row[1] as String;
     if (row[3] == 'plpgsql' && execute.hasMatch(source)) {
       dynamicSql.add(routine);
     }

@@ -7,7 +7,7 @@ export 'src/scenarios.dart'
         ScenarioFixture,
         Scenarios,
         readScenarios;
-export 'src/failure_sites.dart';
+export 'src/failure_sites.dart' hide maskedRoutineBodySql;
 export 'src/row_changes.dart' show RowChanges;
 export 'src/generator.dart';
 export 'src/adapters.dart' hide listedValues, sqlLiteral;

@@ -17,11 +17,12 @@ void main() {
           'pg',
           'class',
           r'odd"name$',
+          'line\nbreak',
           'order_lines',
         ])
           view: [
             {'name': 'order_id', 'type': 'uuid', 'nullable': false},
-            {'name': 'class', 'type': 'integer', 'nullable': true},
+            {'name': 'column\nname', 'type': 'integer', 'nullable': true},
           ],
       },
     }, options);
@@ -54,7 +55,7 @@ Future<void> main() async {
   final db = TestHarnessDb(session);
   for (final read in <Future<Object> Function()>[
     db.session, db.map, db.string, db.stateError, db.testHarnessDb,
-    db.mapRow, db.pg2, db.classValue, db.oddName, db.orderLines,
+    db.mapRow, db.pg2, db.classValue, db.oddName, db.lineBreak, db.orderLines,
   ]) {
     try {
       await read();
@@ -64,10 +65,13 @@ Future<void> main() async {
     throw StateError('The read did not reach the session.');
   }
   for (final name in ['session', 'map', 'string', 'state_error', 'test_harness_db',
-      'map_row', 'pg', 'class', r'odd""name\$', 'order_lines']) {
+      'map_row', 'pg', 'class', r'odd""name\$', 'line\\nbreak', 'order_lines']) {
     if (!session.statements.any((sql) => sql.contains('from test_harness."\$name"'))) {
       throw StateError('The SQL name \$name changed: \${session.statements}');
     }
+  }
+  if (!session.statements.every((sql) => sql.contains('"column\\nname"'))) {
+    throw StateError('The SQL column name changed.');
   }
 }
 ''');

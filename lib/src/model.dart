@@ -701,15 +701,17 @@ const _objectMembers = {'hashCode', 'runtimeType', 'toString', 'noSuchMethod'};
 String pointerSegment(String value) =>
     value.replaceAll('~', '~0').replaceAll('/', '~1');
 
-String dartLiteral(String value) {
+String dartLiteral(String value) => "'${dartStringContent(value)}'";
+
+String dartStringContent(String value) {
   final encoded = jsonEncode(value);
-  final text = encoded
+  return encoded
       .substring(1, encoded.length - 1)
+      .replaceAll(r'\"', '"')
       .replaceAll("'", r"\'")
       .replaceAll(r'$', r'\$')
       .replaceAll('\u2028', r'\u2028')
       .replaceAll('\u2029', r'\u2029');
-  return "'$text'";
 }
 
 /// [value], as decoded from JSON.

@@ -40,45 +40,61 @@ from (
   join pg_namespace n on n.oid = p.pronamespace
   join pg_language l on l.oid = p.prolang
   cross join lateral (
-    with recursive scan(rest, depth, position, masked) as (
-      select coalesce(p.prosrc, '') collate "C", 0, 0, ''::text collate "C"
-      union all
-      select substr(rest, length(part.token) + 1),
-        case when part.token = '/*' then depth + 1
-          when depth > 0 and part.token = '*/' then depth - 1 else depth end,
-        position + length(part.token),
-        case
-          when depth > 0 or left(part.token, 2) in ('--', '/*')
-            then regexp_replace(part.token, E'[^\n]', ' ', 'g')
-          when quote.delimiter is not null or part.token ~ $re$^([eE]'|'|")$re$
-            then case when part.token ~ $re$^'[A-Za-z0-9_.-]+'$$re$ then part.token
-              else '?' || regexp_replace(substr(part.token, 2), E'[^\n]', ' ', 'g') end
-          else part.token end
-      from scan
-      cross join lateral (
-        select case when depth = 0 then (regexp_match(rest,
-          $re$^(\$(?:[a-zA-Z_][a-zA-Z_0-9]*)?\$)$re$))[1] end as delimiter
-      ) quote
-      cross join lateral (
-        select case
-          when depth > 0 then (regexp_match(rest, $re$^(/\*|\*/|[^*/]+|.)$re$))[1]
-          when quote.delimiter is not null and strpos(substr(rest, length(quote.delimiter) + 1), quote.delimiter) > 0
-            then left(rest, 2 * length(quote.delimiter) + strpos(substr(rest, length(quote.delimiter) + 1), quote.delimiter) - 1)
-          else (regexp_match(rest,
-            $re$^(--[^\n]*|/\*|[eE]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|(?:(?![eE]')[^/'"$-])+|.)$re$))[1]
-          end as token
-      ) part
-      where rest <> ''
-    )
-    select string_agg(masked, '' order by position) as body from scan
+    _MASKED_ROUTINE_BODY_
   ) source
   cross join lateral regexp_matches(source.body, $re$_CALL_$re$, 'gi')
     with ordinality as found(captures, ord)
   where p.oid <> '_FUNCTION_'::regproc and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
 ) sites;
 '''
+      .replaceFirst(
+        '_MASKED_ROUTINE_BODY_',
+        maskedRoutineBodySql(keepFailureCodes: true),
+      )
       .replaceAll('_FUNCTION_', name)
       .replaceAll('_CALL_', call);
+}
+
+/// Masks comments and literals in the surrounding query's p.prosrc and keeps
+/// offsets intact for reporting line numbers.
+String maskedRoutineBodySql({bool keepFailureCodes = false}) {
+  final keepCode = keepFailureCodes
+      ? r"part.token ~ $re$^'[A-Za-z0-9_.-]+'$$re$"
+      : 'false';
+  return r'''
+with recursive scan(rest, depth, position, masked) as (
+  select coalesce(p.prosrc, '') collate "C", 0, 0, ''::text collate "C"
+  union all
+  select substr(rest, length(part.token) + 1),
+    case when part.token = '/*' then depth + 1
+      when depth > 0 and part.token = '*/' then depth - 1 else depth end,
+    position + length(part.token),
+    case
+      when depth > 0 or left(part.token, 2) in ('--', '/*')
+        then regexp_replace(part.token, E'[^\n]', ' ', 'g')
+      when quote.delimiter is not null or part.token ~ $re$^([eE]'|'|")$re$
+        then case when _KEEP_FAILURE_CODE_ then part.token
+          else '?' || regexp_replace(substr(part.token, 2), E'[^\n]', ' ', 'g') end
+      else part.token end
+  from scan
+  cross join lateral (
+    select case when depth = 0 then (regexp_match(rest,
+      $re$^(\$(?:[a-zA-Z_][a-zA-Z_0-9]*)?\$)$re$))[1] end as delimiter
+  ) quote
+  cross join lateral (
+    select case
+      when depth > 0 then (regexp_match(rest, $re$^(/\*|\*/|[^*/]+|.)$re$))[1]
+      when quote.delimiter is not null and strpos(substr(rest, length(quote.delimiter) + 1), quote.delimiter) > 0
+        then left(rest, 2 * length(quote.delimiter) + strpos(substr(rest, length(quote.delimiter) + 1), quote.delimiter) - 1)
+      else (regexp_match(rest,
+        $re$^(--[^\n]*|/\*|[eE]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|(?:(?![eE]')[^/'"$-])+|.)$re$))[1]
+      end as token
+  ) part
+  where rest <> ''
+)
+select string_agg(masked, '' order by position) as body from scan
+'''
+      .replaceFirst('_KEEP_FAILURE_CODE_', keepCode);
 }
 
 /// Reads the result of [failureSitesSql].

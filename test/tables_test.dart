@@ -35,6 +35,7 @@ _Json _contract([_Json more = const {}]) => {
         _column('data', 'jsonb', nullable: true),
         _column('bytes', 'bytea'),
         _column(r'odd"name$', 'character varying'),
+        _column('line\nbreak', 'text', nullable: true),
       ],
     },
     ...more,
@@ -89,7 +90,7 @@ Future<void> main() async {
   ));
   await read(() => db.orderFiles.allWhere());
   await read(() => db.orderFiles.oneWhere(kind: OrderFilesKind.b));
-  await read(() => db.orderFiles.maybeOneWhere(oddName: 'x'));
+  await read(() => db.orderFiles.maybeOneWhere(oddName: 'x', lineBreak: 'y'));
   for (final call in session.calls) {
     print(call);
   }
@@ -97,9 +98,9 @@ Future<void> main() async {
   final row = OrderFilesRow._({
     'order_id': 'o', 'class': "it's", 'kind': 'a', 'size': null, 'checked': false,
     'price': '1.50', 'made_on': '2026-01-01', 'made_at': null, 'tags': <Object?>['x'],
-    'data': '{"a":[1]}', r'odd"name\$': 'n',
+    'data': '{"a":[1]}', r'odd"name\$': 'n', 'line\\nbreak': 'y',
   });
-  print([row.orderId, row.classValue, row.kind, row.size, row.price, row.tags, row.data, row.oddName]);
+  print([row.orderId, row.classValue, row.kind, row.size, row.price, row.tags, row.data, row.oddName, row.lineBreak]);
 }
 ''');
     final lines = output.trim().split(RegExp(r'\r?\n'));
@@ -111,11 +112,11 @@ Future<void> main() async {
     );
     expect(lines[1], endsWith('<- []'));
     expect(lines[2], endsWith('<- [b]'));
-    expect(lines[3], endsWith('<- [x]'));
+    expect(lines[3], endsWith('<- [x, y]'));
     expect(lines[4], "[photo, delivery note, it's]");
     expect(
       lines[5],
-      "[o, OrderFilesClassValue.itS, OrderFilesKind.a, null, 1.50, [x], {a: [1]}, n]",
+      "[o, OrderFilesClassValue.itS, OrderFilesKind.a, null, 1.50, [x], {a: [1]}, n, y]",
     );
     expect(
       source,
@@ -124,6 +125,7 @@ Future<void> main() async {
         contains(r'"kind" = ?::shop.file_kind'),
         contains('order by "order_id", "class"'),
         contains(r'"odd""name\$"'),
+        contains(r'"line\nbreak" = ?::text'),
         isNot(contains('bytes')),
         isNot(contains('? data,')),
       ),

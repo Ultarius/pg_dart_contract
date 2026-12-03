@@ -171,6 +171,7 @@ options:
         -- helper.contract_fail('old_line');
         perform $body$helper.contract_fail('inside_string')$body$;
         perform '-- helper.contract_fail(''quoted'')';
+        perform length('execute');
         perform helper.contract_fail
           /* comment between tokens */ (
           'gone'
@@ -179,6 +180,7 @@ options:
       create function helper_cli.get_item() returns helper_cli.item_result language plpgsql stable as $$
       begin perform helper.need_item(); return null; end $$;
       create function helper_cli.preview_item() returns helper_cli.item_result language sql stable as $$
+      /* Retired lookup: /* preserve the sample */ helper.need_item() */
       select row(42, null, 'ready'::helper.cli_state)::helper_cli.item_result $$;
       create function helper_cli.find_item() returns helper_cli.item_result language sql stable as $$
       select null::helper_cli.item_result $$;
