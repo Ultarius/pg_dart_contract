@@ -200,9 +200,15 @@ final class $row {''');
   if (columnEnum != null) {
     out.writeln('\n/// The columns of `${relation.name}` that can be null.');
     out.writeln('enum $columnEnum {');
+    const reserved = {..._objectMembers, 'index', 'values', 'name', 'sql'};
+    final used = {...reserved};
     for (final (index, column) in relation.nullable.indexed) {
+      final member = uniqueName(
+        reserved.contains(column.name) ? '${column.name}Value' : column.name,
+        used,
+      );
       out.writeln(
-        '  ${column.name}(${_literal(column.sql)})${index == relation.nullable.length - 1 ? ';' : ','}',
+        '  $member(${_literal(column.sql)})${index == relation.nullable.length - 1 ? ';' : ','}',
       );
     }
     out.writeln('\n  const $columnEnum(this.sql);\n\n  final String sql;\n}');
@@ -249,7 +255,7 @@ final class _Relation {
   static List<_Column> _columns(String relation, Json json) {
     // The parameters and fields of a row share one scope.
     final used = {..._objectMembers, 'whereNull', 'row', 'rows', 'pg'};
-    return [
+    final columns = [
       for (final column in (json['columns'] as List).cast<Json>())
         if (column['type'] != 'bytea')
           _Column(
@@ -261,6 +267,10 @@ final class _Relation {
             enumType: column['enumType'] as Json?,
           ),
     ];
+    if (columns.isEmpty) {
+      throw FormatException('Table $relation has no supported columns');
+    }
+    return columns;
   }
 }
 

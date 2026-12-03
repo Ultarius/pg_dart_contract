@@ -24,6 +24,7 @@ final class ValueType {
     this.enumValues,
     this.unknownEnumValue = false,
     this.nullable = false,
+    this.nullRowFields,
   });
 
   final ValueKind kind;
@@ -32,6 +33,7 @@ final class ValueType {
   final Map<String, String>? enumValues;
   final bool unknownEnumValue;
   final bool nullable;
+  final List<String>? nullRowFields;
 
   /// Whether a value can hold an enum label that only the JSON it came from knows.
   bool get keepsJson => unknownEnumValue || items?.keepsJson == true;
@@ -41,13 +43,14 @@ final class ValueType {
 
   String get dartType => nullable && name != 'Null' ? '$name?' : name;
 
-  ValueType asNullable() => ValueType(
+  ValueType asNullable({List<String>? nullRowFields}) => ValueType(
     kind,
     name,
     items: items,
     enumValues: enumValues,
     unknownEnumValue: unknownEnumValue,
     nullable: true,
+    nullRowFields: nullRowFields ?? this.nullRowFields,
   );
 }
 
@@ -240,7 +243,28 @@ final class ResponseModel {
     for (final pointer in scope.definitions.keys) {
       scope.resolve(pointer, key);
     }
-    roots[key] = _read(schema, key, name, scope);
+    if (schema['anyOf']
+        case [
+          final Json populated,
+          {'type': 'object', 'const': final Json empty},
+        ]
+        when populated['type'] == 'object' &&
+            populated['properties'] is Json &&
+            empty.isNotEmpty &&
+            empty.values.every((value) => value == null) &&
+            empty.keys.toSet().containsAll(
+              (populated['properties'] as Json).keys,
+            ) &&
+            empty.length == (populated['properties'] as Json).length) {
+      roots[key] = _read(
+        populated,
+        key,
+        name,
+        scope,
+      ).asNullable(nullRowFields: empty.keys.toList());
+    } else {
+      roots[key] = _read(schema, key, name, scope);
+    }
   }
 
   /// Names an enum after its property when every input gives that name the same values,

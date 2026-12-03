@@ -16,8 +16,7 @@ final class DbContract {
     }
     checkSchemas(snapshot, options);
 
-    for (final rpc in (snapshot['rpcs'] as Json).values.cast<Json>()) {
-      if (rpc['effectiveExecute'][options.callerRole] != true) continue;
+    for (final rpc in callableRpcs(snapshot, options)) {
       final name = rpc['name'] as String;
       if (_requests.containsKey(name)) {
         throw FormatException('Ambiguous request for RPC $name');

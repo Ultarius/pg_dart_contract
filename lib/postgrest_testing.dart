@@ -197,7 +197,20 @@ final class PostgrestTestHarness<A extends Object> {
         contract: contract,
         jwt: jwt,
         claims: claims,
-        state: (_, _) => session.state(schemas),
+        state: (_, _) async {
+          if (schemas.isEmpty) {
+            throw StateError(
+              'State checks need tracked tables or stateSchemas',
+            );
+          }
+          final state = await session.state(schemas);
+          if (state is Map && state.isEmpty) {
+            throw StateError(
+              'No tables matched stateSchemas: ${schemas.join(', ')}',
+            );
+          }
+          return state;
+        },
         coverage: exercised,
       );
       return PostgrestTestHarness._(
@@ -235,7 +248,7 @@ final class PostgrestTestHarness<A extends Object> {
     T Function(Object?) decode,
   ) async {
     final result = await call(actor, name, body);
-    if (result.status != 200) {
+    if (result.status != 200 && result.status != 204) {
       throw StateError('$name returned ${result.status}: ${result.body}');
     }
     return decode(result.body);

@@ -490,7 +490,8 @@ select coalesce(jsonb_object_agg(name, hash), '{}') from (
     'select md5(string_agg(r::text, E''\\n'' order by r::text)) as hash from only %I.%I r', n.nspname, c.relname),
     false, true, '')))[1]::text as hash
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
-  where c.relkind = 'r' and n.nspname = any(${list(schemas)})
+  where c.relkind = 'r' and (n.nspname = any(${list(schemas)})
+    or n.nspname || '.' || c.relname = any(${list(schemas)}))
     and not exists (select from excluded e where e.oid = c.oid)
 ) tables;
 ''';

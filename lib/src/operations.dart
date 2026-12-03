@@ -54,9 +54,11 @@ final class Operation {
 }
 
 Iterable<Json> callableRpcs(Json contract, ContractOptions options) =>
-    (contract['rpcs'] as Json).values.cast<Json>().where(
-      (rpc) => rpc['effectiveExecute'][options.callerRole] == true,
-    );
+    contract['apiUsable'] == false
+    ? const Iterable<Json>.empty()
+    : (contract['rpcs'] as Json).values.cast<Json>().where(
+        (rpc) => rpc['effectiveExecute'][options.callerRole] == true,
+      );
 
 /// The operations [ContractOptions.callerRole] may call, in a stable order.
 List<Operation> readOperations(

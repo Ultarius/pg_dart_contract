@@ -22,22 +22,62 @@ final class FailureSite {
 /// another language, is listed as one that cannot be read.
 String failureSitesSql(String function) {
   final name = _function(function);
-  final call = '${name.replaceAll('.', r'\.')}\\s*\\(';
-  return '''
+  final call =
+      r'\m' +
+      name.replaceAll('.', r'\s*\.\s*') +
+      r"\s*\((?:\s*'([A-Za-z0-9_.-]+)'\s*[,)]|)";
+  // Mask comments and strings without moving the positions used in error traces.
+  // Keep simple quoted codes for the literal first-argument check.
+  return r'''
 select coalesce(jsonb_agg(jsonb_build_object('function', function, 'line', line, 'error', error)
   order by function, line, error), '[]')
 from (
-  select n.nspname || '.' || p.proname as function, source.line,
-    case when l.lanname = 'plpgsql' then (regexp_match(found[1], '^\\s*''([A-Za-z0-9_.-]+)''\\s*[,)]'))[1] end as error
+  select n.nspname || '.' || p.proname as function,
+    1 + regexp_count(left(source.body, regexp_instr(source.body, $re$_CALL_$re$, 1, found.ord::int, 0, 'i') - 1), E'\n') as line,
+    case when l.lanname = 'plpgsql' then found.captures[1] end as error
   from pg_proc p
   join pg_namespace n on n.oid = p.pronamespace
   join pg_language l on l.oid = p.prolang
-  -- PL/pgSQL counts from the text behind the opening quotes.
-  cross join lateral regexp_split_to_table(coalesce(p.prosrc, ''), '\\n') with ordinality as source(text, line)
-  cross join lateral regexp_matches(regexp_replace(source.text, '--.*\$', ''), '$call(.*?)(?=$call|\$)', 'g') found
-  where p.oid <> '$name'::regproc and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
+  cross join lateral (
+    with recursive scan(rest, depth, position, masked) as (
+      select coalesce(p.prosrc, '') collate "C", 0, 0, ''::text collate "C"
+      union all
+      select substr(rest, length(part.token) + 1),
+        case when part.token = '/*' then depth + 1
+          when depth > 0 and part.token = '*/' then depth - 1 else depth end,
+        position + length(part.token),
+        case
+          when depth > 0 or left(part.token, 2) in ('--', '/*')
+            then regexp_replace(part.token, E'[^\n]', ' ', 'g')
+          when quote.delimiter is not null or part.token ~ $re$^([eE]'|'|")$re$
+            then case when part.token ~ $re$^'[A-Za-z0-9_.-]+'$$re$ then part.token
+              else '?' || regexp_replace(substr(part.token, 2), E'[^\n]', ' ', 'g') end
+          else part.token end
+      from scan
+      cross join lateral (
+        select case when depth = 0 then (regexp_match(rest,
+          $re$^(\$(?:[a-zA-Z_][a-zA-Z_0-9]*)?\$)$re$))[1] end as delimiter
+      ) quote
+      cross join lateral (
+        select case
+          when depth > 0 then (regexp_match(rest, $re$^(/\*|\*/|[^*/]+|.)$re$))[1]
+          when quote.delimiter is not null and strpos(substr(rest, length(quote.delimiter) + 1), quote.delimiter) > 0
+            then left(rest, 2 * length(quote.delimiter) + strpos(substr(rest, length(quote.delimiter) + 1), quote.delimiter) - 1)
+          else (regexp_match(rest,
+            $re$^(--[^\n]*|/\*|[eE]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|(?:(?![eE]')[^/'"$-])+|.)$re$))[1]
+          end as token
+      ) part
+      where rest <> ''
+    )
+    select string_agg(masked, '' order by position) as body from scan
+  ) source
+  cross join lateral regexp_matches(source.body, $re$_CALL_$re$, 'gi')
+    with ordinality as found(captures, ord)
+  where p.oid <> '_FUNCTION_'::regproc and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
 ) sites;
-''';
+'''
+      .replaceAll('_FUNCTION_', name)
+      .replaceAll('_CALL_', call);
 }
 
 /// Reads the result of [failureSitesSql].

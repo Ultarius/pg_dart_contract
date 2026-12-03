@@ -31,20 +31,35 @@ Future<void> main(List<String> arguments) async {
     }
     final config = args.option('config')!;
     final target = args.option('target');
-    final projects = (await ContractProject.load(config))
-        .where((project) => target == null || project.name == target);
-    if (projects.isEmpty) throw FormatException('Unknown target $target');
+    final configured = await ContractProject.load(config);
+    final projects = configured.where(
+      (project) => target == null || project.name == target,
+    );
     if (command.name == 'compat') {
-      for (final project in projects) {
-        await _compat(project, command.option('base')!, config);
+      await _compat(configured, projects, command.option('base')!, config);
+      if (projects.isEmpty && exitCode == 0) {
+        throw FormatException('Unknown target $target');
       }
       return;
     }
+    if (projects.isEmpty) throw FormatException('Unknown target $target');
 
     final offline = command.name == 'check' && command.flag('offline');
     final update = command.name == 'generate';
     final plans = <ContractProject, Map<String, String>>{};
     final destinations = <String>{};
+    for (final project in configured) {
+      for (final name in [
+        project.snapshot,
+        project.rpcArtifact,
+        project.tablesArtifact,
+      ]) {
+        final destination = project.file(name).path;
+        if (!destinations.add(destination)) {
+          throw FormatException('Multiple artifacts use $destination');
+        }
+      }
+    }
     for (final project in projects) {
       stdout.writeln(
         '${project.name} (${offline ? 'saved' : 'live'} snapshot)',
@@ -54,12 +69,6 @@ Future<void> main(List<String> arguments) async {
             ? await project.readSaved()
             : await project.readLive(_url(project)),
       );
-      for (final name in artifacts.keys) {
-        final destination = project.file(name).path;
-        if (!destinations.add(destination)) {
-          throw FormatException('Multiple artifacts write $destination');
-        }
-      }
       plans[project] = artifacts;
     }
     for (final MapEntry(key: project, value: artifacts) in plans.entries) {
@@ -82,55 +91,79 @@ String _url(ContractProject contract) =>
     ));
 
 Future<void> _compat(
-  ContractProject project,
+  List<ContractProject> configured,
+  Iterable<ContractProject> selected,
   String base,
   String config,
 ) async {
   final local = File(base);
-  final String baseline;
-  ContractProject? baselineProject;
   if (await local.exists()) {
-    baseline = await local.readAsString();
-  } else {
-    final revision = (await _git(project, [
-      'rev-parse',
-      '--verify',
-      '--end-of-options',
-      '$base^{commit}',
-    ])).trim();
-    final prefix = (await _git(project, ['rev-parse', '--show-prefix'])).trim();
-    final configObject = _object(revision, prefix, path.basename(config));
-    final hasConfig = await Process.run('git', [
-      'cat-file',
-      '-e',
-      configObject,
-    ], workingDirectory: project.directory);
-    var baselineSnapshot = project.snapshot;
-    if (hasConfig.exitCode == 0) {
-      baselineProject = ContractProject.parse(
-        await _git(project, ['show', configObject]),
-        configPath: config,
-      ).where((candidate) => candidate.name == project.name).firstOrNull;
-      baselineSnapshot = baselineProject?.snapshot ?? project.snapshot;
+    final baseline = await local.readAsString();
+    for (final project in selected) {
+      await _compare(project, baseline, project);
     }
-    baseline = await _git(project, [
-      'show',
-      _object(revision, prefix, baselineSnapshot),
-    ]);
+    return;
   }
+  final anchor = configured.first;
+  final revision = (await _git(anchor, [
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    '$base^{commit}',
+  ])).trim();
+  final prefix = (await _git(anchor, ['rev-parse', '--show-prefix'])).trim();
+  final configObject = _object(revision, prefix, path.basename(config));
+  final hasConfig = await Process.run('git', [
+    'cat-file',
+    '-e',
+    configObject,
+  ], workingDirectory: anchor.directory);
+  final previous = {
+    if (hasConfig.exitCode == 0)
+      for (final project in ContractProject.parse(
+        await _git(anchor, ['show', configObject]),
+        configPath: config,
+      ))
+        project.name: project,
+  };
+  final removed = previous.keys.toSet().difference(
+    configured.map((project) => project.name).toSet(),
+  );
+  for (final name in removed.toList()..sort()) {
+    stderr.writeln('target_removed:$name: Target was removed from the config');
+    exitCode = 1;
+  }
+  for (final project in selected) {
+    final baselineProject = previous[project.name] ?? project;
+    final baseline = await _git(project, [
+      'show',
+      _object(revision, prefix, baselineProject.snapshot),
+    ]);
+    await _compare(project, baseline, baselineProject);
+  }
+}
+
+Future<void> _compare(
+  ContractProject project,
+  String baseline,
+  ContractProject baselineProject,
+) async {
   final candidate = await project.readSaved();
   final previous = jsonDecode(baseline) as Map<String, dynamic>;
-  project.artifacts(candidate);
   final issues = contractCompatibility(
     previous,
     candidate,
     project.optionsFor(candidate),
-    previousOptions: (baselineProject ?? project).optionsFor(previous),
+    previousOptions: baselineProject.optionsFor(previous),
   );
   for (final issue in issues) {
     stderr.writeln('${project.name}: $issue');
   }
-  if (issues.isNotEmpty) exitCode = 1;
+  if (issues.isNotEmpty) {
+    exitCode = 1;
+  } else {
+    project.artifacts(candidate);
+  }
 }
 
 String _object(String revision, String prefix, String file) {

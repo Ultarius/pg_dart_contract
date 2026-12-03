@@ -65,7 +65,14 @@ SqlArgument sqlArgument(Json parameter, String context) {
     ),
     'integer' || 'bigint' || 'smallint' => SqlArgument._(
       const ValueType(ValueKind.integer, 'int'),
-      const {'type': 'integer'},
+      {
+        'type': 'integer',
+        if (element == 'smallint') ...{'minimum': -32768, 'maximum': 32767},
+        if (element == 'integer') ...{
+          'minimum': -2147483648,
+          'maximum': 2147483647,
+        },
+      },
       array: array,
     ),
     'numeric' || 'real' || 'double precision' => SqlArgument._(

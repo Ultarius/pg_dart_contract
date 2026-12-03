@@ -901,6 +901,12 @@ String _decode(
     ValueKind.any when type.nullable => json,
     _ => value(type.name),
   };
+  if (type.nullRowFields case final fields?) {
+    final tests = fields
+        .map(dartLiteral)
+        .map((key) => '$json.containsKey($key) && $json[$key] == null');
+    return '$json is Map && $json.length == ${fields.length} && ${tests.join(' && ')} ? null : $result';
+  }
   return type.nullable &&
           !const {ValueKind.nil, ValueKind.any}.contains(type.kind)
       ? '$json == null ? null : $result'

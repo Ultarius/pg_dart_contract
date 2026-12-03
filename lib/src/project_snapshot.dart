@@ -73,7 +73,13 @@ Future<Json> readProjectSnapshot(
     declarations,
   ];
   final snapshot = mergeSnapshot(sections);
-  await _addResponses(session, options, snapshot);
+  if (snapshot['apiUsable'] == false) return snapshot;
+  await _addResponses(
+    session,
+    options,
+    snapshot,
+    ((config['nullable_rows'] as List?) ?? const []).cast<String>().toSet(),
+  );
   if (config['failure_function'] case final String function) {
     await _addErrors(session, options, snapshot, function);
   } else if (options.errors?.requireDeclared == true &&
@@ -168,6 +174,7 @@ Future<void> _addResponses(
   pg.Session db,
   ContractOptions options,
   Json snapshot,
+  Set<String> nullableRows,
 ) async {
   final responses = (snapshot['responses'] ??= <String, dynamic>{}) as Json;
   final schemas = (snapshot['schemas'] ??= <String, dynamic>{}) as Json;
@@ -178,6 +185,12 @@ Future<void> _addResponses(
           !options.dispatcherByRpc.containsKey(rpc['name']))
         rpc['name'] as String,
   ];
+  final invalid = nullableRows.difference(pending.toSet());
+  if (invalid.isNotEmpty) {
+    throw FormatException(
+      'nullable_rows needs inferred RPCs: ${invalid.join(', ')}',
+    );
+  }
   if (pending.isEmpty) return;
   final rows = await db.execute(
     r'''
@@ -225,6 +238,7 @@ Future<void> _addResponses(
     ],
   );
   final named = <(int, bool), String>{};
+  final unmatched = {...nullableRows};
   for (final row in rows) {
     final operation = row[0] as String;
     if (responses.containsKey(operation)) {
@@ -233,7 +247,14 @@ Future<void> _addResponses(
     final set = row[2] == true;
     final typeName = row[3] as String?;
     final identity = row[4] as int?;
-    if (named[(identity, set)] case final String existing) {
+    final nullable = nullableRows.contains(operation);
+    if (nullable && (set || identity == null)) {
+      throw FormatException(
+        '$operation must return a single named composite for nullable_rows',
+      );
+    }
+    unmatched.remove(operation);
+    if (named[(identity, set)] case final String existing when !nullable) {
       responses[operation] = existing;
       continue;
     }
@@ -266,17 +287,15 @@ Future<void> _addResponses(
         scalar[postgresEnumAnnotation] = type;
       }
       switch (element) {
-        case 'smallint':
-          scalar.addAll({'minimum': -32768, 'maximum': 32767});
-        case 'integer':
-          scalar.addAll({'minimum': -2147483648, 'maximum': 2147483647});
         case 'uuid':
           scalar['format'] = 'uuid';
       }
       properties[name] = schema;
     }
     final name = dartName(
-      typeName == null
+      nullable
+          ? '${operation}_lookup_result'
+          : typeName == null
           ? '${operation}_result'
           : set
           ? '${typeName}_list'
@@ -287,14 +306,31 @@ Future<void> _addResponses(
       throw FormatException('Response name $name is already used');
     }
     responses[operation] = name;
-    if (identity != null) named[(identity, set)] = name;
+    if (identity != null && !nullable) named[(identity, set)] = name;
     final object = {
       'type': 'object',
       'additionalProperties': false,
       'required': properties.keys.toList(),
       'properties': properties,
     };
-    schemas[name] = set ? {'type': 'array', 'items': object} : object;
+    schemas[name] = nullable
+        ? {
+            'anyOf': [
+              object,
+              {
+                'type': 'object',
+                'const': {for (final field in properties.keys) field: null},
+              },
+            ],
+          }
+        : set
+        ? {'type': 'array', 'items': object}
+        : object;
+  }
+  if (unmatched.isNotEmpty) {
+    throw FormatException(
+      'No composite response for ${unmatched.join(', ')} in nullable_rows',
+    );
   }
 }
 

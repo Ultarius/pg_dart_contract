@@ -80,6 +80,10 @@ final class ContractProject {
   final String snapshot;
   final String outputDirectory;
   final String outputPrefix;
+  String get rpcArtifact =>
+      path.join(outputDirectory, '${outputPrefix}_contract.g.dart');
+  String get tablesArtifact =>
+      path.join(outputDirectory, '${outputPrefix}_tables.g.dart');
   final ContractOptions options;
   final _Json _config;
 
@@ -130,6 +134,11 @@ final class ContractProject {
   /// gap checks are used by live and offline checks.
   Map<String, String> artifacts(Map<String, dynamic> contract) {
     final options = optionsFor(contract);
+    if (contract['apiUsable'] == false) {
+      throw FormatException(
+        '${options.callerRole} lacks USAGE on ${options.schema}',
+      );
+    }
     final json = encodeSnapshot(contract);
     final canonical = jsonDecode(json) as _Json;
     DbContract.fromJson(json, options);
@@ -137,8 +146,8 @@ final class ContractProject {
     if (gaps.isNotEmpty) {
       throw FormatException('Contract gaps for $name\n${encodeSnapshot(gaps)}');
     }
-    final rpc = path.join(outputDirectory, '${outputPrefix}_contract.g.dart');
-    final tables = path.join(outputDirectory, '${outputPrefix}_tables.g.dart');
+    final rpc = rpcArtifact;
+    final tables = tablesArtifact;
     if ([
       rpc,
       tables,
@@ -180,6 +189,16 @@ final class ContractProject {
       final target = file(name);
       if (update) await target.parent.create(recursive: true);
       if (!await syncContractFile(target, content, update: update)) {
+        match = false;
+      }
+    }
+    final tables = file(tablesArtifact);
+    if (!artifacts.containsKey(tablesArtifact) && await tables.exists()) {
+      if (update) {
+        await tables.delete();
+        stdout.writeln('  Removed obsolete ${tables.path}.');
+      } else {
+        stderr.writeln('  ${tables.path} is obsolete.');
         match = false;
       }
     }

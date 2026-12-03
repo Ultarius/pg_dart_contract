@@ -40,7 +40,12 @@ List<CompatibilityIssue> contractCompatibility(
     final newer = next.rpcs[name];
     if (newer == null) {
       issues.add(
-        CompatibilityIssue(name, 'RPC removed or caller lost EXECUTE'),
+        CompatibilityIssue(
+          name,
+          candidate['apiUsable'] == false
+              ? 'RPC unavailable because the caller lost schema USAGE'
+              : 'RPC removed or caller lost EXECUTE',
+        ),
       );
       continue;
     }

@@ -153,7 +153,9 @@ select jsonb_build_object(
     where n.nspname = $schema and acl.privilege_type = 'USAGE'),
   'anonymousExecutable', (select jsonb_agg(oid::regprocedure::text order by oid::regprocedure::text)
     from routines where has_function_privilege($caller, oid, 'execute'))
-);
+) || case when (select has_schema_privilege($caller, n.oid, 'usage')
+                  from pg_namespace n where n.nspname = $schema) is true
+     then '{}'::jsonb else '{"apiUsable": false}'::jsonb end;
 ''';
 }
 

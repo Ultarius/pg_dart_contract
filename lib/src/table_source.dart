@@ -23,8 +23,10 @@ String tableSnapshotSql(
   return '''
 select jsonb_build_object('tables', jsonb_object_agg_unique(relation, definition)) from (
   select r.name as relation, jsonb_build_object(
-    'key', (select coalesce(jsonb_agg(k.attname order by array_position(i.indkey::int2[], k.attnum)), '[]')
-      from pg_index i join pg_attribute k on k.attrelid = i.indrelid and k.attnum = any(i.indkey)
+    'key', (select coalesce(jsonb_agg(a.attname order by k.ord), '[]')
+      from pg_index i
+      join unnest(i.indkey) with ordinality as k(attnum, ord) on k.ord <= i.indnkeyatts
+      join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum
       where i.indrelid = r.name::regclass and i.indisprimary),
     'columns', jsonb_agg(jsonb_build_object(
       'name', a.attname, 'type', format_type(a.atttypid, null), 'nullable', not a.attnotnull

@@ -168,7 +168,8 @@ select jsonb_build_object('scenarios', jsonb_build_object(
       || case when stored is null then '{}' else jsonb_build_object('stored', stored) end), '{}')
     from ${_qualified(fixtures)}),
   'failures', (select coalesce(jsonb_object_agg_unique(operation || '!' || error || coalesce('#' || name, ''),
-    jsonb_strip_nulls(jsonb_build_object('input', input, 'after', after, 'actor', actor))), '{}')
+    jsonb_strip_nulls(jsonb_build_object('after', after, 'actor', actor))
+      || case when input is null then '{}' else jsonb_build_object('input', input) end), '{}')
     from ${_qualified(failures)})));
 ''';
 

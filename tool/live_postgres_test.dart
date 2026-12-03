@@ -3,7 +3,10 @@ import 'dart:io';
 
 import 'package:pg_dart_contract/pg_dart_contract.dart';
 import 'package:pg_dart_contract/postgres.dart';
+import 'package:pg_dart_contract/postgrest_testing.dart';
 import 'package:pg_dart_contract/project.dart';
+import 'package:pg_dart_contract/src/row_changes.dart'
+    show readTableRows, tableRowsSql;
 import 'package:postgres/postgres.dart' as pg;
 import 'package:test/test.dart';
 
@@ -83,11 +86,22 @@ grant select (code) on helper.parts to helper_reader;
       create function helper.contract_fail(code text) returns void language plpgsql as $$
       begin raise exception using errcode = 'PT404', message = code, hint = code; end $$;
       create function helper.need_item() returns void language plpgsql as $$
-      begin perform helper.contract_fail('gone'); end $$;
+      begin
+        /* helper.contract_fail('old_code'); /* nested comment */ */
+        -- helper.contract_fail('old_line');
+        perform $body$helper.contract_fail('inside_string')$body$;
+        perform '-- helper.contract_fail(''quoted'')';
+        perform helper.contract_fail
+          /* comment between tokens */ (
+          'gone'
+        );
+      end $$;
       create function helper_cli.get_item() returns helper_cli.item_result language plpgsql stable as $$
       begin perform helper.need_item(); return null; end $$;
       create function helper_cli.preview_item() returns helper_cli.item_result language sql stable as $$
       select row(42, null, 'ready'::helper.cli_state)::helper_cli.item_result $$;
+      create function helper_cli.find_item() returns helper_cli.item_result language sql stable as $$
+      select null::helper_cli.item_result $$;
       create function helper_cli.list_items() returns table (id integer, title text)
       language sql stable as $$ select id, title from helper.cli_items $$;
       grant usage on schema helper_cli to helper_reader, helper_cli_auditor;
@@ -95,7 +109,8 @@ grant select (code) on helper.parts to helper_reader;
       insert into helper_meta.actors values ('viewer'), ('clerk');
       create table helper_meta.traits (operation text primary key, traits jsonb not null);
       insert into helper_meta.traits values ('get_item','{"roles":["clerk"]}'),
-        ('list_items','{"roles":["clerk"]}'), ('preview_item','{"roles":["clerk"]}');
+        ('list_items','{"roles":["clerk"]}'), ('preview_item','{"roles":["clerk"]}'),
+        ('find_item','{"roles":["clerk"]}');
         create table helper_meta.actions (action text primary key, schema jsonb not null);
         insert into helper_meta.actions values ('example','{"type":"object"}');
         create table helper_meta.nodes (type text primary key, name text not null, schema jsonb not null);
@@ -123,6 +138,7 @@ table_schemas: [helper]
 exclude_tables: [helper.parts, helper.cli_hidden]
 meta_schema: helper_meta
 failure_function: helper.contract_fail
+nullable_rows: [find_item]
 snapshot: db/contract.json
 strict_numbers: true
 require_declared_errors: true
@@ -142,6 +158,7 @@ require_declared_errors: true
     ).toString();
     final snapshot = await project.readLive(url);
     expect(snapshot['operationErrors'], {
+      'find_item': [],
       'get_item': ['gone'],
       'list_items': [],
       'preview_item': [],
@@ -170,6 +187,7 @@ require_declared_errors: true
       ),
       allOf(
         contains('RpcCall<ItemResult>'),
+        contains('RpcCall<FindItemLookupResult?>'),
         contains('final int id;'),
         contains('final CliState state;'),
       ),
@@ -226,6 +244,58 @@ require_declared_errors: true
       }),
       throwsFormatException,
     );
+    final empty = {'id': null, 'title': null, 'state': null};
+    expect(contract.validateResponse('find_item', {}, empty), 'find_item');
+    expect(
+      () => contract.validateResponse('preview_item', {}, empty),
+      throwsFormatException,
+    );
+    expect(
+      () => contract.validateResponse('find_item', {}, {
+        ...empty,
+        'title': 'partial',
+      }),
+      throwsFormatException,
+    );
+    expect(
+      await runDart('''
+${artifacts[project.rpcArtifact]}
+void main() {
+  final call = HelperCliRpc.findItem();
+  print(call.decode({'id': null, 'title': null, 'state': null}));
+  print(call.decode({'id': 42, 'title': null, 'state': 'ready'})!.id);
+}
+''').then((output) => const LineSplitter().convert(output)),
+      ['null', '42'],
+    );
+
+    await db.execute('revoke usage on schema helper_cli from helper_reader');
+    try {
+      final denied = await project.readLive(url);
+      expect(
+        (denied['rpcs'] as Map)
+            .values
+            .first['effectiveExecute']['helper_reader'],
+        isTrue,
+      );
+      expect(readOperations(denied, project.options), isEmpty);
+      expect(
+        contractCompatibility(
+          snapshot,
+          denied,
+          project.options,
+        ).map((issue) => issue.operation),
+        unorderedEquals([
+          'find_item',
+          'get_item',
+          'list_items',
+          'preview_item',
+        ]),
+      );
+      expect(() => project.artifacts(denied), throwsFormatException);
+    } finally {
+      await db.execute('grant usage on schema helper_cli to helper_reader');
+    }
     await db.execute('create table helper.cli_added (id integer primary key)');
     expect(
       (await project.readLive(url))['tables'].keys,
@@ -233,7 +303,16 @@ require_declared_errors: true
     );
     await db.execute(r'''
       create function helper.unqualified_gone() returns void language plpgsql as $$
-      begin perform helper.contract_fail('gone'); end $$;
+      begin
+        /* helper.contract_fail('old_code'); /* nested comment */ */
+        -- helper.contract_fail('old_line');
+        perform $body$helper.contract_fail('inside_string')$body$;
+        perform '-- helper.contract_fail(''quoted'')';
+        perform helper.contract_fail
+          /* comment between tokens */ (
+          'gone'
+        );
+      end $$;
       create function helper_cli.unqualified_item() returns helper_cli.item_result language plpgsql
       set search_path = pg_catalog, helper as $$
       begin perform unqualified_gone(); return null; end $$;
@@ -296,6 +375,91 @@ require_declared_errors: true
         ),
       ),
     );
+  });
+
+  test(
+    'fixture snapshots keep null input keys and ignore included key columns',
+    () async {
+      await db.execute(r'''
+      create table helper.included_key (
+        a integer, b integer, value text, primary key (b, a) include (value)
+      );
+      create table helper.fixture_inputs (
+        name text, operation text, input jsonb, outputs jsonb, vary jsonb, stored jsonb
+      );
+      create table helper.failure_inputs (
+        operation text, error text, name text, actor text, input jsonb, after text[]
+      );
+      insert into helper.failure_inputs(operation, error, input)
+        values ('example', 'bad', '{"title":null}');
+    ''', queryMode: pg.QueryMode.simple);
+      addTearDown(
+        () => db.execute(
+          'drop table helper.included_key, helper.fixture_inputs, helper.failure_inputs',
+        ),
+      );
+      final rows = await session.queryValue(
+        tableRowsSql('helper.included_key'),
+      );
+      final snapshot = await session.queryValue(
+        tableSnapshotSql(['helper.included_key']),
+      ) as Map;
+      expect(snapshot['tables']['helper.included_key']['key'], ['b', 'a']);
+      expect(readTableRows(rows).key, ['b', 'a']);
+      final cases = await session.queryValue(
+        scenarioSnapshotSql(
+          fixtures: 'helper.fixture_inputs',
+          failures: 'helper.failure_inputs',
+        ),
+      ) as Map;
+      expect(cases['scenarios']['failures']['example!bad']['input'], {
+        'title': null,
+      });
+    },
+  );
+
+  test('a typed void call accepts 204 and an unobserved state fails', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'contract-harness-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final project = ContractProject.parse('''
+api_schema: example
+caller_role: visitor
+snapshot: contract.json
+''', configPath: '${directory.path}/pg_dart_contract.yaml').single;
+    final snapshot = contract({'type': 'null'});
+    final rpc = (snapshot['rpcs'] as Map).values.single as Map;
+    rpc['returns'] = 'void';
+    await project
+        .file(project.snapshot)
+        .writeAsString(encodeSnapshot(snapshot));
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      await request.drain<void>();
+      request.response.statusCode = HttpStatus.noContent;
+      await request.response.close();
+    });
+    final url = Uri(
+      scheme: 'postgresql',
+      userInfo:
+          'postgres:${Uri.encodeComponent(_environment('CONTRACT_TEST_DB_PASSWORD'))}',
+      host: '127.0.0.1',
+      port: address.port,
+      path: '/notes',
+      queryParameters: {'sslmode': 'disable'},
+    ).toString();
+    final harness = await PostgrestTestHarness.open<String>(
+      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+      jwt: PostgrestJwt.hs256('local-only-harness-test-signing-key'),
+      claims: (_) => null,
+      project: project,
+      databaseUrl: url,
+    );
+    addTearDown(harness.close);
+    expect(await harness.rpc('visitor', 'status', {}, (body) => body), isNull);
+    await expectLater(harness.driver.state('status', {}), throwsStateError);
   });
 
   test(

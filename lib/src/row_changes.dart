@@ -194,8 +194,9 @@ String tableRowsSql(String table) {
   }
   return '''
 select jsonb_build_object(
-  'key', (select coalesce(jsonb_agg(a.attname), '[]') from pg_index i
-    join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey)
+  'key', (select coalesce(jsonb_agg(a.attname order by k.ord), '[]') from pg_index i
+    join unnest(i.indkey) with ordinality as k(attnum, ord) on k.ord <= i.indnkeyatts
+    join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum
     where i.indrelid = '$table'::regclass and i.indisprimary),
   'rows', (select coalesce(jsonb_agg(to_jsonb(stored)), '[]') from $table stored))::text
 ''';
