@@ -118,6 +118,7 @@ void main() {
     );
     addTearDown(() => directory.delete(recursive: true));
     project = ContractProject.parse('''
+name: booking_api
 api_schema: booking_api
 caller_role: booking_member
 options:

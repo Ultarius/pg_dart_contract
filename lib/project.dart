@@ -21,7 +21,7 @@ typedef _Json = Map<String, dynamic>;
 final class ContractProject {
   ContractProject._(this.name, this.directory, this._config)
     : snapshot = _config['snapshot'] as String? ?? 'db/contract.snapshot.json',
-      outputDirectory = _config['out_dir'] as String? ?? 'lib/generated',
+      outputDirectory = _outputDirectory(_config),
       outputPrefix =
           _config['output_prefix'] as String? ??
           _config['name'] as String? ??
@@ -48,7 +48,7 @@ final class ContractProject {
     if (targets == null) {
       return [
         _target(
-          config['name'] as String? ?? _required(config, 'api_schema'),
+          config['name'] as String? ?? _defaultName(file, config),
           file,
           config,
         ),
@@ -79,8 +79,10 @@ final class ContractProject {
           'Expected a boolean in require_waiver_review',
         );
       }
-      if (config['table_writes'] case final value? when value is! bool) {
-        throw const FormatException('Expected a boolean in table_writes');
+      for (final key in ['table_writes', 'testing', 'include_views']) {
+        if (config[key] case final value? when value is! bool) {
+          throw FormatException('Expected a boolean in $key');
+        }
       }
       if (config['tables_rpc_import'] case final value?
           when value is! String || value.trim().isEmpty) {
@@ -120,9 +122,13 @@ final class ContractProject {
       path.join(outputDirectory, '${outputPrefix}_contract.g.dart');
   String get tablesArtifact =>
       _config['tables_output'] as String? ??
-      path.join(outputDirectory, '${outputPrefix}_tables.g.dart');
+      path.join('test', 'generated', '${outputPrefix}_tables.g.dart');
   String? get readsArtifact => _config['test_reads_output'] as String?;
-  String? get testingArtifact => _config['testing_output'] as String?;
+  String? get testingArtifact =>
+      _config['testing_output'] as String? ??
+      (_config['testing'] == true
+          ? path.join('test', 'generated', '${outputPrefix}_testing.g.dart')
+          : null);
   String? get coverageFile => _config['coverage_file'] as String?;
   String? get acceptedBreaks => _config['accepted_breaks'] as String?;
 
@@ -220,9 +226,12 @@ final class ContractProject {
     String dart(String source, String output) => _config['format_dart'] == false
         ? source
         : formatter.format(source, uri: file(output).uri);
-    String importFrom(String file, String output) => path.posix.joinAll(
-      path.split(path.relative(file, from: path.dirname(output))),
+    String importFrom(String artifact, String output) => path.posix.joinAll(
+      path.split(
+        path.relative(file(artifact).path, from: file(output).parent.path),
+      ),
     );
+    late final rpcPackageImport = _packageImport(file(rpc));
     final tableArtifacts = (canonical['tables'] as Map?)?.isNotEmpty == true
         ? compileDartTables(
             canonical,
@@ -230,6 +239,7 @@ final class ContractProject {
             responseEnums: compiled.responseEnums,
             responseEnumImport:
                 _config['tables_rpc_import'] as String? ??
+                rpcPackageImport ??
                 importFrom(rpc, tables),
             tableWrites: _config['table_writes'] == true,
           )
@@ -249,6 +259,7 @@ final class ContractProject {
           rpcImport:
               _config['testing_rpc_import'] as String? ??
               _config['tables_rpc_import'] as String? ??
+              rpcPackageImport ??
               importFrom(rpc, output),
           tablesImport:
               _config['testing_tables_import'] as String? ??
@@ -384,6 +395,58 @@ final class ContractProject {
 
 Future<_Json> _readObject(File file) async =>
     _object(jsonDecode(await file.readAsString()), file.path);
+
+String _outputDirectory(_Json config) =>
+    config['out_dir'] as String? ?? 'lib/generated';
+
+String _defaultName(File configFile, _Json config) {
+  final directory = configFile.parent.path;
+  final pubspec =
+      _owningPubspec(
+        path.normalize(path.join(directory, _outputDirectory(config))),
+      ) ??
+      _owningPubspec(directory);
+  if (pubspec == null) {
+    throw FormatException(
+      'Set name or add a pubspec.yaml for ${configFile.path}',
+    );
+  }
+  return _packageName(pubspec);
+}
+
+File? _owningPubspec(String directory) {
+  var current = Directory(directory);
+  while (true) {
+    final pubspec = File(path.join(current.path, 'pubspec.yaml'));
+    if (pubspec.existsSync()) return pubspec;
+    final parent = current.parent;
+    if (path.equals(parent.path, current.path)) return null;
+    current = parent;
+  }
+}
+
+String _packageName(File pubspec) {
+  final yaml = loadYaml(pubspec.readAsStringSync());
+  if (yaml case {'name': final String name}
+      when RegExp(r'^[a-z_][a-z0-9_]*$').hasMatch(name)) {
+    return name;
+  }
+  throw FormatException('Expected a Dart package name in ${pubspec.path}');
+}
+
+String? _packageImport(File artifact) {
+  final pubspec = _owningPubspec(artifact.parent.path);
+  if (pubspec == null) return null;
+  final lib = path.join(pubspec.parent.path, 'lib');
+  if (!path.isWithin(lib, artifact.path)) return null;
+  return Uri(
+    scheme: 'package',
+    pathSegments: [
+      _packageName(pubspec),
+      ...path.split(path.relative(artifact.path, from: lib)),
+    ],
+  ).toString();
+}
 
 _Json _object(Object? value, String context) {
   if (value is! Map || value.keys.any((key) => key is! String)) {

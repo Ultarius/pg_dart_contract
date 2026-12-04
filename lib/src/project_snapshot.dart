@@ -27,7 +27,12 @@ Future<Json> readProjectSnapshot(
   final meta = config['meta_schema'] as String? ?? 'meta';
   await _checkSchemas(session, [options.schema, ...tableSchemas]);
   final tables = {
-    ...await _tables(session, tableSchemas, excluded),
+    ...await _tables(
+      session,
+      tableSchemas,
+      excluded,
+      includeViews: config['include_views'] == true,
+    ),
     ...((config['tables'] as List?) ?? const []).cast<String>(),
   }.toList()..sort();
   final metadata = await _relations(session, meta);
@@ -39,7 +44,7 @@ Future<Json> readProjectSnapshot(
     await query(
       catalogSnapshotSql(
         options,
-        auditRoles: await _schemaGrantees(session, options.schema),
+        auditRoles: await _apiGrantees(session, options.schema),
       ),
     ),
     if (tables.isNotEmpty)
@@ -117,14 +122,27 @@ Future<Json> readProjectSnapshot(
 
 Object? _decode(Object? value) => value is String ? jsonDecode(value) : value;
 
-Future<List<String>> _schemaGrantees(pg.Session db, String schema) async {
+Future<List<String>> _apiGrantees(pg.Session db, String schema) async {
   final rows = await db.execute(
     r'''
-    select distinct role.rolname::text
-    from pg_catalog.pg_namespace n
-    cross join lateral pg_catalog.aclexplode(n.nspacl) acl
-    join pg_catalog.pg_roles role on role.oid = acl.grantee
-    where n.nspname = $1 and acl.privilege_type = 'USAGE' and role.oid <> n.nspowner
+    with api as (
+      select oid, nspacl, nspowner from pg_catalog.pg_namespace where nspname = $1
+    ), grantees as (
+      select acl.grantee
+      from api n cross join lateral pg_catalog.aclexplode(n.nspacl) acl
+      where acl.privilege_type = 'USAGE' and acl.grantee <> n.nspowner
+      union
+      select acl.grantee
+      from api n join pg_catalog.pg_proc p on p.pronamespace = n.oid
+      cross join lateral pg_catalog.aclexplode(p.proacl) acl
+      where acl.privilege_type = 'EXECUTE'
+        and not exists (select from pg_catalog.pg_depend d
+          where d.classid = 'pg_catalog.pg_proc'::regclass
+            and d.objid = p.oid and d.deptype = 'e')
+    )
+    select role.rolname::text
+    from grantees join pg_catalog.pg_roles role on role.oid = grantees.grantee
+    where not role.rolsuper and role.rolname !~ '^pg_'
     order by 1
   ''',
     parameters: [schema],
@@ -150,14 +168,16 @@ Future<void> _checkSchemas(pg.Session db, List<String> schemas) async {
 Future<List<String>> _tables(
   pg.Session db,
   List<String> schemas,
-  List<String> exclude,
-) async {
+  List<String> exclude, {
+  required bool includeViews,
+}) async {
   if (schemas.isEmpty) return [];
   final rows = await db.execute(
     r'''
     select n.nspname || '.' || c.relname
       from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-    where n.nspname = any($1::text[]) and c.relkind in ('r', 'p')
+    where n.nspname = any($1::text[])
+      and (c.relkind in ('r', 'p') or ($3::boolean and c.relkind = 'v'))
       and not c.relispartition
       and not (n.nspname || '.' || c.relname = any($2::text[]))
       and not exists (select from pg_catalog.pg_depend d
@@ -167,6 +187,7 @@ Future<List<String>> _tables(
     parameters: [
       pg.TypedValue(pg.Type.textArray, schemas),
       pg.TypedValue(pg.Type.textArray, exclude),
+      includeViews,
     ],
   );
   return [for (final row in rows) row.single as String];

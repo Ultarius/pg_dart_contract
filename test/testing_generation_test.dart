@@ -10,6 +10,8 @@ void main() {
   test(
     'test-only dispatcher wiring checks calls and preserves scenarios',
     () async {
+      final temp = await Directory.systemTemp.createTemp('contract-testing-');
+      addTearDown(() => temp.delete(recursive: true));
       final project = ContractProject.parse('''
 name: desk
 api_schema: api
@@ -18,7 +20,7 @@ coverage_file: gaps.json
 testing_output: test/desk_testing.g.dart
 options:
   dispatcher: {rpc: submit, key: p_do, input: p_with}
-''', configPath: 'pg_dart_contract.yaml').single;
+''', configPath: '${temp.path}/pg_dart_contract.yaml').single;
       final snapshot = mergeSnapshot([
         {
           'actors': ['visitor'],
@@ -100,8 +102,6 @@ final class _NeverDriver implements pg_contract.BehaviourDriver<DeskActor> {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 ''';
-      final temp = await Directory.systemTemp.createTemp('contract-testing-');
-      addTearDown(() => temp.delete(recursive: true));
       for (final entry in artifacts.entries) {
         final file = File.fromUri(
           temp.uri.resolve(entry.key.replaceAll('\\', '/')),

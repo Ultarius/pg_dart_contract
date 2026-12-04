@@ -18,6 +18,7 @@ void main() {
       );
       addTearDown(() => directory.delete(recursive: true));
       final project = ContractProject.parse('''
+name: example
 api_schema: example
 caller_role: visitor
 coverage_file: reviewed.json
@@ -98,6 +99,7 @@ require_waiver_review: true
       addTearDown(() => directory.delete(recursive: true));
       final config = File('${directory.path}/pg_dart_contract.yaml');
       await config.writeAsString('''
+name: example
 api_schema: example
 caller_role: visitor
 snapshot: current.json
@@ -325,7 +327,7 @@ tables_rpc_import: package:example/generated/example_contract.g.dart
         fixtures,
         contains("import 'package:example/generated/example_contract.g.dart'"),
       );
-      expect(fixtures, contains('_rpcContract.RpcArgument<String>? note'));
+      expect(fixtures, contains('pg_rpc.RpcArgument<String>? note'));
       expect(
         files[project.rpcArtifact],
         contains('final class RpcArgument<T>'),
@@ -353,6 +355,99 @@ audit_roles: [web_anon]
     expect(project.options.unknownResponseEnums, isFalse);
     expect(project.options.roles, ['web_anon']);
   });
+
+  test(
+    'default names and imports use the package owning the RPC file',
+    () async {
+      final workspace = await Directory.systemTemp.createTemp(
+        'contract-owner-',
+      );
+      addTearDown(() => workspace.delete(recursive: true));
+      await File.fromUri(workspace.uri.resolve('pubspec.yaml'))
+          .writeAsString('name: workspace_root\n');
+      final manifest = File.fromUri(
+        workspace.uri.resolve('packages/client/pubspec.yaml'),
+      );
+      await manifest.parent.create(recursive: true);
+      await manifest.writeAsString('name: owned_client\n');
+
+      ContractProject project(String destination, {String extra = ''}) =>
+          ContractProject.parse(
+            '''
+api_schema: example
+caller_role: visitor
+out_dir: $destination
+coverage_file: gaps.json
+table_writes: true
+testing: true
+$extra
+''',
+            configPath: workspace.uri
+                .resolve('pg_dart_contract.yaml')
+                .toFilePath(),
+          ).single;
+
+      final snapshot = contract({'type': 'string'})
+        ..['actors'] = ['visitor']
+        ..['tables'] = {
+          'app.entries': {
+            'kind': 'table',
+            'key': ['id'],
+            'columns': [
+              {'name': 'id', 'type': 'bigint'},
+            ],
+          },
+        };
+      final library = project('packages/client/lib/rpc');
+      expect(library.name, 'owned_client');
+      expect(library.options.rpcClass, 'OwnedClientRpc');
+      expect(
+        library.file(library.tablesArtifact).uri.path,
+        endsWith('/test/generated/owned_client_tables.g.dart'),
+      );
+      expect(
+        library.file(library.testingArtifact!).uri.path,
+        endsWith('/test/generated/owned_client_testing.g.dart'),
+      );
+      final files = library.artifacts(snapshot);
+      for (final path in [library.tablesArtifact, library.testingArtifact]) {
+        expect(
+          files[path],
+          contains(
+            "import 'package:owned_client/rpc/owned_client_contract.g.dart'",
+          ),
+        );
+      }
+
+      final tool = project('packages/client/tool');
+      final toolFiles = tool.artifacts(snapshot);
+      expect(
+        toolFiles[tool.tablesArtifact],
+        contains(
+          "import '../../packages/client/tool/owned_client_contract.g.dart'",
+        ),
+      );
+      expect(
+        toolFiles[tool.testingArtifact],
+        contains(
+          "import '../../packages/client/tool/owned_client_contract.g.dart'",
+        ),
+      );
+
+      final override = project(
+        'packages/client/lib/rpc',
+        extra: '''
+testing_output: test/custom.dart
+testing_rpc_import: package:shim/rpc.dart
+''',
+      );
+      expect(override.testingArtifact, 'test/custom.dart');
+      expect(
+        override.artifacts(snapshot)[override.testingArtifact],
+        contains("import 'package:shim/rpc.dart'"),
+      );
+    },
+  );
 
   test('legacy naming overrides take precedence over the output prefix', () {
     final project = ContractProject.parse('''
@@ -405,6 +500,7 @@ targets:
       );
       addTearDown(() => directory.delete(recursive: true));
       final project = ContractProject.parse('''
+name: example
 api_schema: example
 caller_role: visitor
 snapshot: db/contract.json
@@ -422,6 +518,7 @@ snapshot: db/contract.json
         isTrue,
       );
       final obsolete = project.file(project.tablesArtifact);
+      await obsolete.parent.create(recursive: true);
       await obsolete.writeAsString('// obsolete\n');
       expect(await project.sync(files, update: false), isFalse);
       expect(await obsolete.exists(), isTrue);

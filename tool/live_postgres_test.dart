@@ -154,11 +154,16 @@ options:
       create schema helper_cli;
       create schema helper_meta;
       create role helper_cli_auditor nologin;
+      create role helper_cli_execute nologin;
+      create role helper_cli_no_grants nologin;
       create table helper_meta.errors (code text primary key, http_status int not null);
       insert into helper_meta.errors values ('gone',404);
       create type helper.cli_state as enum ('ready', 'done');
       create table helper.cli_items (id integer primary key, title text, state helper.cli_state not null);
       create table helper.cli_hidden (id integer primary key);
+      create view helper.cli_view as select id from helper.cli_items;
+      create view helper.cli_hidden_view as select id from helper.cli_hidden;
+      create materialized view helper.cli_materialized as select id from helper.cli_items;
       create domain helper_cli.required_id as integer not null;
       create domain helper_cli.nested_id as helper_cli.required_id;
       create domain helper_cli.required_state as helper.cli_state not null;
@@ -187,6 +192,8 @@ options:
       create function helper_cli.list_items() returns table (id integer, title text)
       language sql stable as $$ select id, title from helper.cli_items $$;
       grant usage on schema helper_cli to helper_reader, helper_cli_auditor;
+      revoke execute on function helper_cli.get_item() from public;
+      grant execute on function helper_cli.get_item() to helper_reader, helper_cli_execute;
       create table helper_meta.actors (name text primary key);
       insert into helper_meta.actors values ('viewer'), ('clerk');
       create table helper_meta.traits (operation text primary key, traits jsonb not null);
@@ -201,12 +208,14 @@ options:
       () => db.execute('''
       drop schema helper_cli cascade;
       drop schema helper_meta cascade;
-      drop role helper_cli_auditor;
+      drop role helper_cli_auditor, helper_cli_execute, helper_cli_no_grants;
       drop function helper.need_item();
       drop table if exists helper.orphan_source;
       drop function if exists helper.trigger_gone();
       drop function if exists helper.unqualified_gone();
       drop function helper.contract_fail(text);
+      drop materialized view helper.cli_materialized;
+      drop view helper.cli_view, helper.cli_hidden_view;
       drop table helper.cli_items, helper.cli_hidden;
         drop table if exists helper.cli_added;
       drop type helper.cli_state;
@@ -214,10 +223,12 @@ options:
     );
 
     const config = '''
+name: helper_cli
 api_schema: helper_cli
 caller_role: helper_reader
+audit_roles: [helper_cli_no_grants]
 table_schemas: [helper]
-exclude_tables: [helper.parts, helper.cli_hidden]
+exclude_tables: [helper.parts, helper.cli_hidden, helper.cli_hidden_view]
 meta_schema: helper_meta
 failure_function: helper.contract_fail
 nullable_rows: [find_item]
@@ -246,10 +257,29 @@ require_declared_errors: true
       'preview_item': [],
     });
     expect((snapshot['tables'] as Map).keys, ['helper.cli_items']);
+    final withViews = await ContractProject.parse('''$config
+include_views: true
+tables: [helper.cli_hidden]
+''', configPath: 'pg_dart_contract.yaml').single.readLive(url);
+    expect((withViews['tables'] as Map).keys, [
+      'helper.cli_hidden',
+      'helper.cli_items',
+      'helper.cli_view',
+    ]);
+    expect(withViews['tables']['helper.cli_view']['kind'], 'view');
     expect(snapshot['actors'], ['clerk', 'viewer']);
     expect(
-      (snapshot['rpcs'] as Map).values.first['effectiveExecute'],
+      snapshot['rpcs']['helper_cli.find_item()']['effectiveExecute'],
       containsPair('helper_cli_auditor', true),
+    );
+    final privileges =
+        snapshot['rpcs']['helper_cli.get_item()']['effectiveExecute'];
+    expect(privileges, containsPair('helper_cli_execute', true));
+    expect(privileges, containsPair('helper_cli_no_grants', false));
+    expect(privileges, isNot(contains('pg_read_all_data')));
+    expect(
+      snapshot['apiUsageGrants'],
+      isNot(contains(containsPair('role', 'helper_cli_execute'))),
     );
     expect(snapshot['traits']['get_item'], {
       'roles': ['clerk'],
@@ -276,7 +306,7 @@ require_declared_errors: true
     );
     expect(
       artifacts.values.any(
-        (value) => value.contains('final _rpcContract.CliState state;'),
+        (value) => value.contains('final pg_rpc.CliState state;'),
       ),
       isTrue,
     );
@@ -506,6 +536,7 @@ void main() {
     );
     addTearDown(() => directory.delete(recursive: true));
     final project = ContractProject.parse('''
+name: example
 api_schema: example
 caller_role: visitor
 snapshot: contract.json
@@ -1052,7 +1083,7 @@ Future<void> main() async {
   final db = await pg.Connection.open(
     pg.Endpoint(host: '127.0.0.1', port: ${address.port}, database: 'notes', username: 'postgres', password: '${_environment('CONTRACT_TEST_DB_PASSWORD')}'),
     settings: const pg.ConnectionSettings(sslMode: pg.SslMode.disable));
-  final tables = TestTables(_fixture.PostgresTestSession(db));
+  final tables = TestTables(pg_fixtures.PostgresTestSession(db));
   try {
     final table = tables.fixtureWrites;
     final row = await table.insert(amount: '12345678901234567890123.000000000001', mood: FixtureWritesMood.busy);
