@@ -28,6 +28,50 @@ final class FailureSpec {
   final String? actor;
 }
 
+/// Combines the declared scenarios and test cases without shadowing an ID.
+Json mergeScenarioLayers(
+  Json snapshot,
+  Json overlay, {
+  Map<String, FailureSpec> failures = const {},
+}) {
+  final saved = (snapshot['scenarios'] as Json?) ?? const <String, dynamic>{};
+  final supplied = (overlay['scenarios'] as Json?) ?? const <String, dynamic>{};
+  final generated = scenarioSnapshot(fixtures: const {}, failures: failures);
+  return {
+    ...snapshot,
+    ...overlay,
+    'scenarios': <String, dynamic>{
+      ...saved,
+      ...supplied,
+      'fixtures': _uniqueCases('fixture', [
+        saved['fixtures'],
+        supplied['fixtures'],
+      ]),
+      'failures': _uniqueCases('failure', [
+        saved['failures'],
+        supplied['failures'],
+        generated['scenarios']['failures'],
+      ]),
+    },
+  };
+}
+
+Json _uniqueCases(String kind, List<Object?> sources) {
+  final merged = <String, dynamic>{};
+  for (final source in sources.whereType<Object>()) {
+    if (source is! Json) {
+      throw FormatException('Expected an object of scenario ${kind}s');
+    }
+    for (final entry in source.entries) {
+      if (merged.containsKey(entry.key)) {
+        throw FormatException('Duplicate scenario $kind ${entry.key}');
+      }
+      merged[entry.key] = entry.value;
+    }
+  }
+  return merged;
+}
+
 /// Publishes Dart-authored scenarios in the same format as database-backed ones.
 /// The normal contract compiler checks operations, error codes and references.
 Json scenarioSnapshot({

@@ -65,15 +65,15 @@ void main() {
   print(_inputFor(DeskOperation.submitShip, ship));
   try { _inputFor(DeskOperation.submitReturn, ship); } on ArgumentError { print('wrong action'); }
   final failures = DeskFailures(
-    submitShip: SubmitShipFailures(denied: ship),
-    submitReturn: SubmitReturnFailures(denied: const _contract.FailureSpec(after: ['example'])),
+    submitShip: SubmitShipFailures(denied: FailureCase.call(ship)),
+    submitReturn: SubmitReturnFailures(denied: const FailureCase.spec(_contract.FailureSpec(after: ['example']))),
   )._specs();
-  final merged = _withFailures({}, {
+  try { SubmitReturnFailures(denied: FailureCase.call(ship))._specs(); }
+  on ArgumentError { print('wrong failure action'); }
+  final merged = _contract.mergeScenarioLayers(${jsonEncode(snapshot)}, {
     'scenarios': {'fixtures': {'example': {'operation': 'submit.ship', 'input': <String, dynamic>{}}}, 'failures': {'submit.ship!denied#other': {'input': <String, dynamic>{}}}},
-  }, failures);
-  final scenarios = _contract.readScenarios({
-    ...${jsonEncode(snapshot)}, ...merged,
-  }, const _contract.ContractOptions(
+  }, failures: failures);
+  final scenarios = _contract.readScenarios(merged, const _contract.ContractOptions(
     schema: 'api', callerRole: 'visitor',
     dispatcher: _contract.DispatcherOptions(rpc: 'submit', key: 'p_do', input: 'p_with'),
   ));
@@ -83,6 +83,10 @@ void main() {
   }
   print(DeskError.tryFromWire('denied')?.status);
   print(DeskOperation.tryFromWire('submit.return')?.rpc);
+  final native = DeskCallResult._(ship, (status: 403, body: {'code': '42501'}));
+  print([native.nativeCode, native.error]);
+  final good = DeskCallResult._(ship, (status: 200, body: {'code': 'plant'}));
+  print(good.nativeCode);
 }
 ''';
       final temp = await Directory.systemTemp.createTemp('contract-testing-');
@@ -105,13 +109,35 @@ void main() {
       expect(result.stdout.toString().trim().split(RegExp(r'\r?\n')), [
         '{id: 42}',
         'wrong action',
+        'wrong failure action',
         '[example]',
         '[submit.ship!denied#other, {}, []]',
         '[submit.return!denied, {}, [example]]',
         '[submit.ship!denied, {id: 42}, []]',
         '409',
         'submit',
+        '[42501, null]',
+        'null',
       ]);
+      await probe.writeAsString('''
+void invalidFailureCases() {
+  SubmitShipFailures(denied: 'not a failure case');
+  SubmitShipFailures(denied: FailureCase<int>.call(RpcCall<int>('submit', {}, (json) => 0)));
+}
+''', mode: FileMode.append);
+      final rejected = await Process.run(Platform.resolvedExecutable, [
+        '--packages=$packages',
+        probe.path,
+      ]);
+      expect(rejected.exitCode, isNot(0));
+      expect(
+        rejected.stderr,
+        allOf(
+          contains('FailureCase<String>'),
+          contains('FailureCase<int>'),
+          contains('not a failure case'),
+        ),
+      );
     },
   );
 }

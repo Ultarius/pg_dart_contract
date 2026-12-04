@@ -315,6 +315,79 @@ Future<Map<String, String>> _run(_Shelf shelf, [_Json? contract]) async {
 }
 
 void main() {
+  test('scenario layers preserve all distinct IDs and refuse duplicates', () {
+    final saved = scenarioSnapshot(
+      fixtures: {'saved': const FixtureSpec('status', input: {})},
+      failures: {'status!gone': const FailureSpec()},
+    );
+    final overlay = scenarioSnapshot(
+      fixtures: {'dart': const FixtureSpec('status', input: {})},
+      failures: {'status!gone#dart': const FailureSpec()},
+    );
+    final merged = mergeScenarioLayers(saved, overlay);
+    expect(merged['scenarios']['fixtures'].keys, ['saved', 'dart']);
+    expect(merged['scenarios']['failures'].keys, [
+      'status!gone',
+      'status!gone#dart',
+    ]);
+    final withGroups = mergeScenarioLayers(
+      saved,
+      overlay,
+      failures: {
+        'status!gone#grouped': const FailureSpec(after: ['saved']),
+      },
+    );
+    expect(
+      withGroups['scenarios']['fixtures'],
+      merged['scenarios']['fixtures'],
+    );
+    expect(withGroups['scenarios']['failures'].keys, [
+      'status!gone',
+      'status!gone#dart',
+      'status!gone#grouped',
+    ]);
+
+    for (final (source, id, kind) in [
+      (
+        scenarioSnapshot(
+          fixtures: {'saved': const FixtureSpec('status', input: {})},
+          failures: {},
+        ),
+        'saved',
+        'fixture',
+      ),
+      (
+        scenarioSnapshot(
+          fixtures: {},
+          failures: {'status!gone': const FailureSpec()},
+        ),
+        'status!gone',
+        'failure',
+      ),
+    ]) {
+      expect(
+        () => mergeScenarioLayers(saved, source),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            'Duplicate scenario $kind $id',
+          ),
+        ),
+      );
+    }
+    for (final id in ['status!gone', 'status!gone#dart']) {
+      expect(
+        () => mergeScenarioLayers(
+          saved,
+          overlay,
+          failures: {id: const FailureSpec()},
+        ),
+        throwsFormatException,
+      );
+    }
+  });
+
   test('strict row changes account for each updated column', () {
     final actual = RowChanges.between(
       [

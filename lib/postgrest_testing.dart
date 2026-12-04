@@ -290,7 +290,7 @@ final class PostgrestTestHarness<A extends Object> {
     Map<String, FixtureOutput> resolvers = const {},
     Future<Object> Function(A)? callerId,
   }) => behaviourChecks(
-    {...snapshot, ...scenarios},
+    mergeScenarioLayers(snapshot, scenarios),
     contract.options,
     actors: actors,
     named: named,
