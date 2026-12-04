@@ -11,6 +11,32 @@ String generateDartTables(
   Map<String, String> responseEnums = const {},
   String? responseEnumImport,
   bool tableWrites = false,
+}) => compileDartTables(
+  contract,
+  options,
+  responseEnums: responseEnums,
+  responseEnumImport: responseEnumImport,
+  tableWrites: tableWrites,
+).source;
+
+typedef DartRaceKey = ({String name, String wire, String type, String value});
+typedef DartRaceTable = ({
+  String method,
+  String relation,
+  List<DartRaceKey> keys,
+});
+typedef DartTableArtifacts = ({
+  String source,
+  bool takesSession,
+  List<DartRaceTable> races,
+});
+
+DartTableArtifacts compileDartTables(
+  Json contract,
+  ContractOptions options, {
+  Map<String, String> responseEnums = const {},
+  String? responseEnumImport,
+  bool tableWrites = false,
 }) {
   final className = dartName(options.tablesClass, upper: true);
   final types = {
@@ -127,7 +153,38 @@ T _single<T>(List<T> rows, String table, List<(String, String)> filters) =>
         'Expected one row in $table, got ${rows.length} for ${[for (final (condition, value) in filters) condition.replaceFirst('?', "'$value'")].join(' and ')}.',
       );
 ''');
-  return out.toString();
+  final races = <DartRaceTable>[];
+  final usedRaceMethods = <String>{};
+  for (final relation in relations) {
+    // Older catalog snapshots have a primary key only for base tables.
+    if (relation.key.isEmpty ||
+        (relation.kind != null && relation.kind != 'table')) {
+      continue;
+    }
+    final keys = <DartRaceKey>[
+      for (final wire in relation.key)
+        for (final column in relation.columns)
+          if (column.wire == wire && column.supportsWrite)
+            (
+              name: column.name,
+              wire: wire,
+              type: column.sharedEnum
+                  ? column.dartType.split('.').last
+                  : column.enumName == null
+                  ? column.writeType
+                  : '_tables.${column.dartType}',
+              value: column.fixtureValue(column.name),
+            ),
+    ];
+    if (keys.length != relation.key.length) continue;
+    final suffix = keys.length == 1 && keys.single.wire == 'id' ? 'Id' : 'Key';
+    races.add((
+      method: uniqueName('${relation.getter}By$suffix', usedRaceMethods),
+      relation: relation.name,
+      keys: keys,
+    ));
+  }
+  return (source: out.toString(), takesSession: writes, races: races);
 }
 
 void _writeRelation(

@@ -253,6 +253,10 @@ final class PostgrestTestHarness<A extends Object> {
 
   Set<String> get unexercised => contract.unexercised(coverage.exercised);
 
+  /// Uses the same default state scope as behaviour checks when [schemas] is omitted.
+  Future<Object?> state({List<String>? schemas}) =>
+      schemas == null ? driver.state('', const {}) : session.state(schemas);
+
   Future<CallResult> call(
     A actor,
     String rpc,
@@ -304,6 +308,7 @@ final class PostgrestTestHarness<A extends Object> {
     Map<String, Object?> where, {
     required List<Future<T> Function()> calls,
     String? queryContains,
+    bool exact = false,
   }) async {
     if (calls.isEmpty) throw ArgumentError('Supply competing calls');
     final blocker = await pg.Connection.openFromUrl(_databaseUrl);
@@ -318,7 +323,7 @@ final class PostgrestTestHarness<A extends Object> {
           await blocker.runTx((tx) async {
             final lock = PostgresTestSession(tx);
             final pid = await lock.backendId();
-            await lock.lockRow(relation, where);
+            await lock.lockRow(relation, where, exact: exact);
             locked.complete();
             await session.waitForLockWaiters(
               pid,

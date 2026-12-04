@@ -7,8 +7,11 @@ import 'package:postgres/postgres.dart' as pg;
 import 'package:yaml/yaml.dart';
 
 import 'pg_dart_contract.dart';
+import 'src/generator.dart' show compileDartArtifacts;
 import 'src/model.dart' show dartName;
 import 'src/project_snapshot.dart';
+import 'src/tables.dart' show compileDartTables;
+import 'src/testing_generator.dart';
 import 'src/waivers.dart';
 
 typedef _Json = Map<String, dynamic>;
@@ -85,6 +88,20 @@ final class ContractProject {
           'Expected a Dart import in tables_rpc_import',
         );
       }
+      for (final key in [
+        'testing_output',
+        'testing_rpc_import',
+        'testing_tables_import',
+      ]) {
+        if (config[key] case final value?
+            when value is! String || value.trim().isEmpty) {
+          throw FormatException('Expected a path in $key');
+        }
+      }
+      if (project.testingArtifact case final output?
+          when path.split(path.normalize(output)).contains('lib')) {
+        throw const FormatException('testing_output must stay outside lib/');
+      }
       if (project.acceptedBreaks case final file? when file.trim().isEmpty) {
         throw const FormatException('Expected a path in accepted_breaks');
       }
@@ -105,6 +122,7 @@ final class ContractProject {
       _config['tables_output'] as String? ??
       path.join(outputDirectory, '${outputPrefix}_tables.g.dart');
   String? get readsArtifact => _config['test_reads_output'] as String?;
+  String? get testingArtifact => _config['testing_output'] as String?;
   String? get coverageFile => _config['coverage_file'] as String?;
   String? get acceptedBreaks => _config['accepted_breaks'] as String?;
 
@@ -113,6 +131,7 @@ final class ContractProject {
     rpcArtifact,
     tablesArtifact,
     ?readsArtifact,
+    ?testingArtifact,
     ?coverageFile,
     ?acceptedBreaks,
   ];
@@ -188,9 +207,10 @@ final class ContractProject {
       }
       paths.add(destination);
     }
-    final compiled = compileDartContract(
+    final compiled = compileDartArtifacts(
       canonical,
       options,
+      prefix: dartName(outputPrefix, upper: true),
       allowEmptyActors: true,
       includeRpcArgument: _config['table_writes'] == true,
     );
@@ -200,25 +220,44 @@ final class ContractProject {
     String dart(String source, String output) => _config['format_dart'] == false
         ? source
         : formatter.format(source, uri: file(output).uri);
-    final artifacts = {
-      snapshot: json,
-      rpc: dart(compiled.source, rpc),
-      if ((contract['tables'] as Map?)?.isNotEmpty ?? false)
-        tables: dart(
-          generateDartTables(
+    String importFrom(String file, String output) => path.posix.joinAll(
+      path.split(path.relative(file, from: path.dirname(output))),
+    );
+    final tableArtifacts = (canonical['tables'] as Map?)?.isNotEmpty == true
+        ? compileDartTables(
             canonical,
             options,
             responseEnums: compiled.responseEnums,
             responseEnumImport:
                 _config['tables_rpc_import'] as String? ??
-                path.posix.joinAll(
-                  path.split(path.relative(rpc, from: path.dirname(tables))),
-                ),
+                importFrom(rpc, tables),
             tableWrites: _config['table_writes'] == true,
-          ),
-          tables,
-        ),
+          )
+        : null;
+    final artifacts = {
+      snapshot: json,
+      rpc: dart(compiled.source, rpc),
+      if (tableArtifacts != null) tables: dart(tableArtifacts.source, tables),
     };
+    if (testingArtifact case final output?) {
+      artifacts[output] = dart(
+        generateDartTesting(
+          canonical,
+          options,
+          compiled,
+          target: name,
+          rpcImport:
+              _config['testing_rpc_import'] as String? ??
+              _config['tables_rpc_import'] as String? ??
+              importFrom(rpc, output),
+          tablesImport:
+              _config['testing_tables_import'] as String? ??
+              importFrom(tables, output),
+          tables: tableArtifacts,
+        ),
+        output,
+      );
+    }
     if (readsArtifact case final output?) {
       artifacts[output] = dart(
         generateDartTestReads(canonical, options),

@@ -100,6 +100,29 @@ List<Operation> readOperations(
   ]..sort((a, b) => a.id.compareTo(b.id));
 }
 
+Map<String, String> operationMembers(List<Operation> operations) {
+  final used = {
+    'name',
+    'index',
+    'values',
+    'wireValue',
+    'rpc',
+    'action',
+    'tryFromWire',
+    'hashCode',
+    'runtimeType',
+    'toString',
+    'noSuchMethod',
+  };
+  return {
+    for (final operation in operations)
+      operation.id: uniqueName(
+        dartName(operation.id.replaceAll('.', '_')),
+        used,
+      ),
+  };
+}
+
 List<String> _arguments(Json rpc) => [
   for (final parameter in (rpc['parameters'] as List).cast<Json>())
     ?parameter['name'] as String?,

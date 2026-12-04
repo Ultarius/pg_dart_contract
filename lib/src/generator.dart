@@ -36,6 +36,33 @@ String generateDartContract(Json contract, ContractOptions options) =>
   bool allowEmptyActors = false,
   bool includeRpcArgument = false,
 }) {
+  final compiled = compileDartArtifacts(
+    contract,
+    options,
+    allowEmptyActors: allowEmptyActors,
+    includeRpcArgument: includeRpcArgument,
+  );
+  return (source: compiled.source, responseEnums: compiled.responseEnums);
+}
+
+typedef DartContractArtifacts = ({
+  String source,
+  String prefix,
+  String errorEnum,
+  String operationEnum,
+  Map<String, String> operationTypes,
+  Map<String, String> responseEnums,
+  Map<String, List<String>> responseFields,
+  Set<String> names,
+});
+
+DartContractArtifacts compileDartArtifacts(
+  Json contract,
+  ContractOptions options, {
+  String? prefix,
+  bool allowEmptyActors = false,
+  bool includeRpcArgument = false,
+}) {
   if (contract['version'] != 1) {
     throw const FormatException('Unknown contract version');
   }
@@ -59,8 +86,15 @@ String generateDartContract(Json contract, ContractOptions options) =>
     unknownResponseEnums: options.unknownResponseEnums,
   );
   final rpcClass = dartName(options.rpcClass, upper: true);
+  final stem =
+      prefix ??
+      (rpcClass.endsWith('Rpc') && rpcClass.length > 3
+          ? rpcClass.substring(0, rpcClass.length - 3)
+          : rpcClass);
+  final operationEnum = '${stem}Operation';
   model.reserve('RpcCall', 'RPC helpers');
   model.reserve(rpcClass, 'RPC helpers');
+  model.reserve(operationEnum, 'operations');
   final hasOptionalArguments = callableRpcs(contract, options).any(
     (rpc) => (rpc['parameters'] as List).cast<Json>().any(
       (parameter) => parameter['required'] != true,
@@ -86,12 +120,11 @@ String generateDartContract(Json contract, ContractOptions options) =>
           !config.requireDeclared) {
     throw const FormatException('No errors are declared');
   }
-  final errorEnum = errors.isEmpty
-      ? null
-      : dartName(options.errors!.enumName, upper: true);
-  if (errorEnum != null) {
-    model.reserve(errorEnum, 'errors');
-  }
+  final errorEnum = dartName(
+    options.errors?.enumName ?? '${stem}Error',
+    upper: true,
+  );
+  model.reserve(errorEnum, 'errors');
   readTraits(contract, options);
   final actors = readActors(contract);
   if (actors.isEmpty && options.actorEnum != null && !allowEmptyActors) {
@@ -365,9 +398,8 @@ final class RpcCall {
     out.writeln('  }$decoder);\n');
   }
   out.writeln('}');
-  if (errorEnum != null) {
-    _writeErrors(out, errorEnum, errors, options.errors!.field);
-  }
+  _writeErrors(out, errorEnum, errors, options.errors?.field ?? 'hint');
+  _writeOperations(out, operationEnum, operations);
   if (actorEnum != null) {
     final used = {
       'hashCode', 'runtimeType', 'toString', 'noSuchMethod', //
@@ -479,7 +511,39 @@ T _jsonValue<T>(Object? value, String field) {
   throw FormatException('Expected \$field to be \$T');
 }''');
   }
-  return (source: out.toString(), responseEnums: model.responseEnums);
+  return (
+    source: out.toString(),
+    prefix: stem,
+    errorEnum: errorEnum,
+    operationEnum: operationEnum,
+    operationTypes: {
+      for (final operation in operations)
+        operation.id: response(operation.id, operation.rpc).dartType,
+    },
+    responseEnums: model.responseEnums,
+    responseFields: {
+      for (final definition in model.declarations.whereType<TypeDef>())
+        if (!definition.input &&
+            definition.fields.isNotEmpty &&
+            model.roots.values.any((root) => root.name == definition.name))
+          definition.name: [for (final field in definition.fields) field.key],
+    },
+    names: {
+      rpcClass,
+      errorEnum,
+      operationEnum,
+      'RpcCall',
+      'RpcArgument',
+      ?actorEnum,
+      ...inputClasses.values,
+      for (final definition in model.declarations)
+        if (definition
+            case TypeDef(:final name) ||
+                UnionDef(:final name) ||
+                ValueType(:final name))
+          name,
+    },
+  );
 }
 
 Iterable<Json> _argumentEnums(Json contract, ContractOptions options) => [
@@ -629,7 +693,7 @@ void _writeErrors(
 ) {
   final used = {
     'hashCode', 'runtimeType', 'toString', 'noSuchMethod', //
-    'name', 'index', 'values', 'status', 'wireValue', 'fromBody',
+    'name', 'index', 'values', 'status', 'wireValue', 'fromBody', 'tryFromWire',
   };
   final members = {
     for (final error in errors.keys) error: uniqueName(dartName(error), used),
@@ -639,7 +703,7 @@ void _writeErrors(
 /// The declared errors, which stay the same when their message changes.
 enum $name {''');
   out.writeln(
-    '${[for (final entry in members.entries) '  ${entry.value}(${dartLiteral(entry.key)}, ${errors[entry.key]})'].join(',\n')};',
+    '${[if (members.isEmpty) "  unknown('', 0)", for (final entry in members.entries) '  ${entry.value}(${dartLiteral(entry.key)}, ${errors[entry.key]})'].join(',\n')};',
   );
   out.writeln('''
 
@@ -651,8 +715,41 @@ enum $name {''');
   /// The error in the body of a failed call, or null for one this client does not know.
   static $name? fromBody(Object? body) {
     final error = body is Map ? body[${dartLiteral(field)}] : null;
+    return error is String ? tryFromWire(error) : null;
+  }
+
+  static $name? tryFromWire(String? wire) {
+    if (wire == null || wire.isEmpty) return null;
     for (final value in values) {
-      if (value.wireValue == error) return value;
+      if (value.wireValue == wire) return value;
+    }
+    return null;
+  }
+}''');
+}
+
+void _writeOperations(
+  StringBuffer out,
+  String name,
+  List<Operation> operations,
+) {
+  final members = operationMembers(operations);
+  out.writeln('''
+
+/// A callable RPC or dispatcher action.
+enum $name {
+${[if (operations.isEmpty) "  unknown('', '', null)", for (final operation in operations) '  ${members[operation.id]}(${dartLiteral(operation.id)}, ${dartLiteral(operation.rpc)}, ${operation.action == null ? 'null' : dartLiteral(operation.action!)})'].join(',\n')};
+
+  const $name(this.wireValue, this.rpc, this.action);
+
+  final String wireValue;
+  final String rpc;
+  final String? action;
+
+  static $name? tryFromWire(String? wire) {
+    if (wire == null || wire.isEmpty) return null;
+    for (final value in values) {
+      if (value.wireValue == wire) return value;
     }
     return null;
   }

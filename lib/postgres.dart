@@ -71,14 +71,21 @@ final class PostgresTestSession {
   }
 
   /// Locks one matching row until the supplied transaction completes.
-  Future<void> lockRow(String relation, Map<String, Object?> where) async {
+  Future<void> lockRow(
+    String relation,
+    Map<String, Object?> where, {
+    bool exact = false,
+  }) async {
     if (db is! pg.TxSession) {
       throw StateError('A row lock requires an open transaction');
     }
     if (where.isEmpty) throw ArgumentError('Supply the row filter');
     await requireDisposable();
+    final table = _relation(relation);
     final rows = await db.execute(
-      'select 1 from ${_relation(relation)} t where to_jsonb(t) @> \$1::jsonb limit 2 for update',
+      exact
+          ? 'select 1 from $table t cross join pg_catalog.jsonb_populate_record(null::$table, \$1::jsonb) matched where ${_fixturePredicates(where)} limit 2 for update of t'
+          : 'select 1 from $table t where to_jsonb(t) @> \$1::jsonb limit 2 for update',
       parameters: [pg.TypedValue(pg.Type.jsonb, where)],
     );
     if (rows.length != 1) {
