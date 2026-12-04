@@ -110,7 +110,11 @@ A list can leave out a failure that the database has. Use three checks together.
 
 1. Configure `failure_function` for live discovery. The scanner follows schema-qualified calls and catalog-recorded dependencies and finds literal calls it can attribute to RPCs. A detected orphan or a detected site with a dynamic code needs explicit resolution. PL/pgSQL routing can still contain paths the scan cannot see.
 2. Link triggers, unqualified helpers, or dynamic sites to operations with `failureSiteOperations`. For periodic coverage, run `traceFailuresSql` on a marked disposable database. `failureSiteOf` reads the caller from the error's `details`, and `unreachedFailures` lists discovered sites the suite did not reach. A site waiver requires a reason and becomes stale once the site is reached or removed.
-3. Keep the trigger, RLS policy, and CHECK constraint inventory in the consuming suite. `PostgresTestSession.databaseRules` and `checkConstraints` provide inventory reads. Exercise the rules through the HTTP role and tenant matrix and assert the stored result.
+3. Keep the trigger, RLS policy, and constraint inventory in the consuming suite. `PostgresTestSession.databaseRules` and `constraints` provide inventory reads. Exercise the rules through the HTTP role and tenant matrix and assert the stored result.
+
+An RPC that validates its input keeps passing when a migration drops the table constraint behind it. `constraints` returns CHECK, UNIQUE, FOREIGN KEY, and EXCLUDE constraints, domain CHECKs, and unique indexes that back no constraint, such as a partial unique index, each with PostgreSQL's rendering of its definition. A constraint added `NOT VALID` keeps that suffix until it is validated, and a unique index whose concurrent build failed ends in `INVALID`. Copies that partitions inherit are left out, so adding a partition keeps a fixed inventory. `checkConstraints` still returns only CHECK constraint names.
+
+A fixed `databaseRules` list does not notice a new table created without RLS. Assert that `tablesWithoutRls(schemas)` is empty, or lists only the tables meant to go without, and pass `requireForced: true` when RLS must also bind table owners. Partitions are checked individually, because a query that names a partition uses that partition's RLS. `PostgresPrivilegeAudit.definersOwnedBySuperuser` finds SECURITY DEFINER functions left owned by a superuser, such as after a migration run as `postgres`. Check it alongside `definersWithoutSearchPath`.
 
 ## Coverage
 

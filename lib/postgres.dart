@@ -230,6 +230,83 @@ final class PostgresTestSession {
       row.single as String,
   };
 
+  /// CHECK, UNIQUE, FOREIGN KEY and EXCLUDE constraints, domain CHECK
+  /// constraints, and unique indexes that back no constraint, such as a
+  /// partial unique index, in the requested schemas.
+  ///
+  /// Each line is `constraint schema.table.name DEFINITION`,
+  /// `domain schema.domain.name DEFINITION` or
+  /// `index schema.table.name DEFINITION`, with PostgreSQL's own rendering of
+  /// the definition. A constraint that is not validated ends in `NOT VALID`,
+  /// and a unique index that failed to build ends in `INVALID`. Constraints and
+  /// indexes that partitions inherit from their partitioned table are left out,
+  /// so adding a partition keeps the inventory. Primary keys are left out, and
+  /// so are relations owned by an extension. A table that a foreign key names
+  /// is qualified with its schema when that schema is not on the search_path.
+  Future<Set<String>> constraints(List<String> schemas) async => {
+    for (final row in await db.execute(
+      r'''
+      select 'constraint ' || n.nspname || '.' || r.relname || '.' || c.conname || ' ' || pg_catalog.pg_get_constraintdef(c.oid, true)
+      from pg_catalog.pg_constraint c
+      join pg_catalog.pg_class r on r.oid = c.conrelid
+      join pg_catalog.pg_namespace n on n.oid = r.relnamespace
+      where c.contype in ('c', 'u', 'f', 'x') and c.conislocal and c.conparentid = 0
+        and n.nspname = any($1::text[])
+        and not exists (select from pg_catalog.pg_depend d
+          where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = r.oid and d.deptype = 'e')
+      union all
+      select 'domain ' || n.nspname || '.' || t.typname || '.' || c.conname || ' ' || pg_catalog.pg_get_constraintdef(c.oid, true)
+      from pg_catalog.pg_constraint c
+      join pg_catalog.pg_type t on t.oid = c.contypid
+      join pg_catalog.pg_namespace n on n.oid = t.typnamespace
+      where c.contype = 'c' and n.nspname = any($1::text[])
+        and not exists (select from pg_catalog.pg_depend d
+          where d.classid = 'pg_catalog.pg_type'::regclass and d.objid = t.oid and d.deptype = 'e')
+      union all
+      select 'index ' || n.nspname || '.' || r.relname || '.' || x.relname || ' ' || pg_catalog.pg_get_indexdef(i.indexrelid)
+        || case when i.indisvalid then '' else ' INVALID' end
+      from pg_catalog.pg_index i
+      join pg_catalog.pg_class x on x.oid = i.indexrelid
+      join pg_catalog.pg_class r on r.oid = i.indrelid
+      join pg_catalog.pg_namespace n on n.oid = r.relnamespace
+      where i.indisunique and not i.indisprimary and n.nspname = any($1::text[])
+        -- A foreign key also records the referenced index in conindid.
+        and not exists (select from pg_catalog.pg_constraint k
+          where k.conindid = i.indexrelid and k.conrelid = i.indrelid and k.contype in ('p', 'u', 'x'))
+        and not exists (select from pg_catalog.pg_inherits h where h.inhrelid = i.indexrelid)
+        and not exists (select from pg_catalog.pg_depend d
+          where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = r.oid and d.deptype = 'e')
+      ''',
+      parameters: [pg.TypedValue(pg.Type.textArray, schemas)],
+    ))
+      row.single as String,
+  };
+
+  /// Tables and partitioned tables in [schemas] without row level security,
+  /// in name order. With [requireForced], tables whose RLS does not also bind
+  /// their owner are listed too. Each partition is checked on its own, since a
+  /// query that names a partition uses that partition's RLS. Tables owned by
+  /// an extension are left out.
+  Future<List<String>> tablesWithoutRls(
+    List<String> schemas, {
+    bool requireForced = false,
+  }) async => [
+    for (final row in await db.execute(
+      r'''
+      select n.nspname || '.' || c.relname
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      where c.relkind in ('r', 'p') and n.nspname = any($1::text[])
+        and not (c.relrowsecurity and (c.relforcerowsecurity or not $2::boolean))
+        and not exists (select from pg_catalog.pg_depend d
+          where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')
+      order by 1
+      ''',
+      parameters: [pg.TypedValue(pg.Type.textArray, schemas), requireForced],
+    ))
+      row.single as String,
+  ];
+
   /// Names of CHECK constraints belonging to the requested schemas.
   Future<Set<String>> checkConstraints(List<String> schemas) async => {
     for (final row in await db.execute(

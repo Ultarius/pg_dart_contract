@@ -62,6 +62,19 @@ final class PostgresPrivilegeAudit {
         [pg.TypedValue(pg.Type.textArray, schemas)],
       );
 
+  /// SECURITY DEFINER functions owned by a superuser, which run with every
+  /// privilege. A migration run as `postgres` leaves these behind. Functions
+  /// owned by an extension are left out.
+  Future<List<String>> definersOwnedBySuperuser(List<String> schemas) => _names(
+    r'''
+    select p.oid::regprocedure::text from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+    join pg_catalog.pg_roles r on r.oid = p.proowner
+    where n.nspname = any($1::text[]) and p.prosecdef and r.rolsuper and not exists
+      (select from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+    order by 1''',
+    [pg.TypedValue(pg.Type.textArray, schemas)],
+  );
+
   /// Returns a PostgreSQL error to the caller if the role cannot perform the operation.
   /// A successful operation is also rolled back.
   Future<void> probeAs(

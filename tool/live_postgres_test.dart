@@ -944,6 +944,112 @@ snapshot: contract.json
     expect(await audit.definersWithoutSearchPath(['helper']), isEmpty);
   });
 
+  test('integrity inventories see what a migration can weaken silently', () async {
+    const schema = ['helper_integrity'];
+    await db.execute(r'''
+      create schema helper_integrity;
+      create domain helper_integrity.code as text check (value ~ '^[a-z]+$');
+      create table helper_integrity.events (
+        id integer primary key, code helper_integrity.code not null, ref integer not null,
+        capacity integer not null, sold integer not null default 0,
+        constraint events_sold_check check (sold <= capacity),
+        deleted_at timestamptz, during tstzrange,
+        unique (code), exclude using gist (during with &&));
+      create unique index events_active_code on helper_integrity.events (lower(code)) where deleted_at is null;
+      create unique index events_ref on helper_integrity.events (ref);
+      create table helper_integrity.bookings (
+        id integer primary key,
+        event_id integer not null references helper_integrity.events on delete cascade deferrable initially deferred,
+        event_ref integer);
+      alter table helper_integrity.bookings add constraint bookings_event_ref_fkey
+        foreign key (event_ref) references helper_integrity.events (ref) not valid;
+      create table helper_integrity.ledger (
+        id integer not null, at date not null, amount integer check (amount <> 0), unique (id, at))
+        partition by range (at);
+      create table helper_integrity.ledger_2026 partition of helper_integrity.ledger
+        for values from ('2026-01-01') to ('2027-01-01');
+      create table helper_integrity.imports (digest text);
+      insert into helper_integrity.imports values ('same'), ('same');
+      create function helper_integrity.definer() returns integer language sql
+        security definer set search_path = pg_catalog as 'select 1';
+    ''', queryMode: pg.QueryMode.simple);
+    addTearDown(() => db.execute('drop schema helper_integrity cascade'));
+    // A concurrent build that fails leaves an index that enforces nothing.
+    await expectLater(
+      db.execute(
+        'create unique index concurrently imports_digest on helper_integrity.imports (digest)',
+      ),
+      throwsA(isA<pg.ServerException>()),
+    );
+
+    const unchanged = {
+      'constraint helper_integrity.events.events_sold_check CHECK (sold <= capacity)',
+      'constraint helper_integrity.events.events_code_key UNIQUE (code)',
+      'constraint helper_integrity.events.events_during_excl EXCLUDE USING gist (during WITH &&)',
+      'constraint helper_integrity.bookings.bookings_event_id_fkey FOREIGN KEY (event_id) REFERENCES helper_integrity.events(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED',
+      'constraint helper_integrity.ledger.ledger_amount_check CHECK (amount <> 0)',
+      'constraint helper_integrity.ledger.ledger_id_at_key UNIQUE (id, at)',
+      "domain helper_integrity.code.code_check CHECK (VALUE ~ '^[a-z]+\$'::text)",
+      'index helper_integrity.events.events_active_code CREATE UNIQUE INDEX events_active_code ON helper_integrity.events USING btree (lower((code)::text)) WHERE (deleted_at IS NULL)',
+      // A foreign key refers to this index, and it still backs no constraint.
+      'index helper_integrity.events.events_ref CREATE UNIQUE INDEX events_ref ON helper_integrity.events USING btree (ref)',
+    };
+    const referenced =
+        'constraint helper_integrity.bookings.bookings_event_ref_fkey FOREIGN KEY (event_ref) REFERENCES helper_integrity.events(ref)';
+    expect(await session.constraints(schema), {
+      ...unchanged,
+      '$referenced NOT VALID',
+      'index helper_integrity.imports.imports_digest CREATE UNIQUE INDEX imports_digest ON helper_integrity.imports USING btree (digest) INVALID',
+    });
+    await db.execute('''
+      create table helper_integrity.ledger_2027 partition of helper_integrity.ledger
+        for values from ('2027-01-01') to ('2028-01-01');
+      alter table helper_integrity.bookings validate constraint bookings_event_ref_fkey;
+      drop index helper_integrity.imports_digest;
+      alter table helper_integrity.events drop constraint events_sold_check;
+    ''', queryMode: pg.QueryMode.simple);
+    expect(await session.constraints(schema), {
+      ...unchanged.where((line) => !line.contains('events_sold_check')),
+      referenced,
+    });
+
+    final everyTable = [
+      'helper_integrity.bookings',
+      'helper_integrity.events',
+      'helper_integrity.imports',
+      'helper_integrity.ledger',
+      'helper_integrity.ledger_2026',
+      'helper_integrity.ledger_2027',
+    ];
+    expect(await session.tablesWithoutRls(schema), everyTable);
+    await db.execute(
+      'alter table helper_integrity.events enable row level security',
+    );
+    final others = [
+      for (final name in everyTable)
+        if (!name.endsWith('.events')) name,
+    ];
+    expect(await session.tablesWithoutRls(schema), others);
+    expect(
+      await session.tablesWithoutRls(schema, requireForced: true),
+      everyTable,
+    );
+    await db.execute(
+      'alter table helper_integrity.events force row level security',
+    );
+    expect(await session.tablesWithoutRls(schema, requireForced: true), others);
+
+    final audit = PostgresPrivilegeAudit(db);
+    expect(await audit.definersOwnedBySuperuser(schema), [
+      'helper_integrity.definer()',
+    ]);
+    expect(await audit.definersWithoutSearchPath(schema), isEmpty);
+    await db.execute(
+      'alter function helper_integrity.definer() owner to helper_reader',
+    );
+    expect(await audit.definersOwnedBySuperuser(schema), isEmpty);
+  });
+
   test('a session sees that another one waits for its lock', () async {
     await session.call('helper.add', [
       {'code': 'locked'},
