@@ -46,6 +46,8 @@ The metadata schema can also publish `schemas(name, schema)`, `responses(operati
 
 Set `table_writes: true` and run `generate` against the migrated database to add typed fixture commands. Set `tables_output` to a file under `test/` to keep these dependencies in test code. Construct the generated `*Tables` with `harness.session`. Supported base tables expose `insert`, `deleteWhere`, and a primary-key updater when the key and changes can be typed. `insert` returns the stored row with exact decimals as strings. Generated and always-identity fields have no write parameter. Omitted values preserve database defaults. Use `RpcArgument(null)` for an explicit NULL on an insertable nullable column with a default, or on a nullable update field. Views and tables with unsupported types still use their generated readers and the generic fixture helpers remain available.
 
+When tables are generated under `test/` and the RPC contract is imported with a `package:` URI, set `tables_rpc_import` to that same URI. Dart uses the URI to identify shared enums and `RpcArgument`.
+
 `truncateTrackedTables()` resets tracked base tables, skips views, and looks up relation kinds from PostgreSQL when using a snapshot saved before kinds were recorded.
 
 Set `coverage_file` to check a reviewed waiver file on live and offline runs. Generation removes resolved waivers and requires an explicit reason for every remaining gap. Use `require_waiver_review: true` to require an owner, issue/review tag, or expiry. Set `accepted_breaks` to a separate file for exact compatibility waivers against the selected baseline. See the [release gates](doc/operations.md#consumer-release-gates).

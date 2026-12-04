@@ -290,6 +290,49 @@ targets:
     },
   );
 
+  test(
+    'fixture commands can share the canonical RPC import from test code',
+    () {
+      final project = ContractProject.parse('''
+name: example
+api_schema: example
+caller_role: visitor
+table_writes: true
+coverage_file: gaps.json
+tables_output: test/generated/tables.g.dart
+tables_rpc_import: package:example/generated/example_contract.g.dart
+''', configPath: 'pg_dart_contract.yaml').single;
+      final snapshot = contract({'type': 'string'});
+      ((snapshot['rpcs'] as Map).values.single as Map)['parameters'] = [];
+      snapshot['tables'] = {
+        'app.entries': {
+          'kind': 'table',
+          'key': ['id'],
+          'columns': [
+            {'name': 'id', 'type': 'bigint'},
+            {
+              'name': 'note',
+              'type': 'text',
+              'nullable': true,
+              'hasDefault': true,
+            },
+          ],
+        },
+      };
+      final files = project.artifacts(snapshot);
+      final fixtures = files[project.tablesArtifact];
+      expect(
+        fixtures,
+        contains("import 'package:example/generated/example_contract.g.dart'"),
+      );
+      expect(fixtures, contains('_rpcContract.RpcArgument<String>? note'));
+      expect(
+        files[project.rpcArtifact],
+        contains('final class RpcArgument<T>'),
+      );
+    },
+  );
+
   test('a name supplies the generated types and paths by default', () {
     final project = ContractProject.parse('''
 name: box_office

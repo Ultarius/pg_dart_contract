@@ -79,6 +79,12 @@ final class ContractProject {
       if (config['table_writes'] case final value? when value is! bool) {
         throw const FormatException('Expected a boolean in table_writes');
       }
+      if (config['tables_rpc_import'] case final value?
+          when value is! String || value.trim().isEmpty) {
+        throw const FormatException(
+          'Expected a Dart import in tables_rpc_import',
+        );
+      }
       if (project.acceptedBreaks case final file? when file.trim().isEmpty) {
         throw const FormatException('Expected a path in accepted_breaks');
       }
@@ -203,9 +209,11 @@ final class ContractProject {
             canonical,
             options,
             responseEnums: compiled.responseEnums,
-            responseEnumImport: path.posix.joinAll(
-              path.split(path.relative(rpc, from: path.dirname(tables))),
-            ),
+            responseEnumImport:
+                _config['tables_rpc_import'] as String? ??
+                path.posix.joinAll(
+                  path.split(path.relative(rpc, from: path.dirname(tables))),
+                ),
             tableWrites: _config['table_writes'] == true,
           ),
           tables,
