@@ -367,11 +367,14 @@ Map<String, dynamic> _withFailures(
     ...overlay,
     'scenarios': {
       ...base, ...scenarios,
-      'fixtures': {
+      'fixtures': <String, dynamic>{
         ...?(base['fixtures'] as Map<String, dynamic>?),
         ...?(scenarios['fixtures'] as Map<String, dynamic>?),
       },
-      'failures': {...existing, ...(generated['scenarios']['failures'] as Map)},
+      'failures': <String, dynamic>{
+        ...existing,
+        ...(generated['scenarios']['failures'] as Map<String, dynamic>),
+      },
     },
   };
 }

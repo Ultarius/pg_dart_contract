@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -57,7 +58,8 @@ options:
       expect(runtime, contains('enum DeskOperation'));
       expect(runtime, contains('enum DeskError'));
       expect(runtime, isNot(contains("import 'package:")));
-      final testProgram = '''
+      final testProgram =
+          '''
 void main() {
   final ship = RpcCall<String>('submit', {'p_do': 'ship', 'p_with': {'id': 42}}, (json) => json as String);
   print(_inputFor(DeskOperation.submitShip, ship));
@@ -67,10 +69,18 @@ void main() {
     submitReturn: SubmitReturnFailures(denied: const _contract.FailureSpec(after: ['example'])),
   )._specs();
   final merged = _withFailures({}, {
-    'scenarios': {'fixtures': {'example': {'input': {}}}, 'failures': {'submit.ship!denied#other': {'input': {}}}},
+    'scenarios': {'fixtures': {'example': {'operation': 'submit.ship', 'input': <String, dynamic>{}}}, 'failures': {'submit.ship!denied#other': {'input': <String, dynamic>{}}}},
   }, failures);
-  print(merged['scenarios']['fixtures'].keys.toList());
-  print(merged['scenarios']['failures']);
+  final scenarios = _contract.readScenarios({
+    ...${jsonEncode(snapshot)}, ...merged,
+  }, const _contract.ContractOptions(
+    schema: 'api', callerRole: 'visitor',
+    dispatcher: _contract.DispatcherOptions(rpc: 'submit', key: 'p_do', input: 'p_with'),
+  ));
+  print(scenarios.fixtures.keys.toList());
+  for (final failure in scenarios.failures) {
+    print([failure.id, failure.input, failure.after]);
+  }
   print(DeskError.tryFromWire('denied')?.status);
   print(DeskOperation.tryFromWire('submit.return')?.rpc);
 }
@@ -96,7 +106,9 @@ void main() {
         '{id: 42}',
         'wrong action',
         '[example]',
-        '{submit.ship!denied#other: {input: {}}, submit.return!denied: {input: {}, after: [example]}, submit.ship!denied: {input: {id: 42}}}',
+        '[submit.ship!denied#other, {}, []]',
+        '[submit.return!denied, {}, [example]]',
+        '[submit.ship!denied, {id: 42}, []]',
         '409',
         'submit',
       ]);
