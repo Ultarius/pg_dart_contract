@@ -34,6 +34,7 @@ String generateDartContract(Json contract, ContractOptions options) =>
   Json contract,
   ContractOptions options, {
   bool allowEmptyActors = false,
+  bool includeRpcArgument = false,
 }) {
   if (contract['version'] != 1) {
     throw const FormatException('Unknown contract version');
@@ -65,7 +66,7 @@ String generateDartContract(Json contract, ContractOptions options) =>
       (parameter) => parameter['required'] != true,
     ),
   );
-  if (hasOptionalArguments || typed.isNotEmpty) {
+  if (includeRpcArgument || hasOptionalArguments || typed.isNotEmpty) {
     model.reserve('RpcArgument', 'RPC helpers');
   }
   final inputClasses = {
@@ -333,16 +334,7 @@ final class RpcCall {
     );
   }
 
-  if (needsArgument) {
-    out.writeln('''
-/// A supplied argument, including an explicit SQL NULL.
-final class RpcArgument<T> {
-  const RpcArgument(this.value);
-
-  final T? value;
-}
-''');
-  }
+  if (includeRpcArgument || needsArgument) out.writeln(rpcArgumentDeclaration);
   out.writeln('abstract final class $rpcClass {');
   for (final rpc in rpcs.values) {
     final wire = dartLiteral(rpc.wireName);

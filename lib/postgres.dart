@@ -8,6 +8,9 @@ import 'package:postgres/postgres.dart' as pg;
 import 'src/behaviour.dart' show stateSnapshotSql;
 import 'src/disposable_database.dart';
 import 'src/failure_sites.dart';
+import 'src/fixture_projection.dart';
+
+export 'src/fixture_projection.dart' show FixtureProjection;
 
 part 'src/postgres_privileges.dart';
 
@@ -34,14 +37,37 @@ final class PostgresTestSession {
       (_snapshot?['tables'] as Map<String, dynamic>?)?.keys.toList() ??
       const [];
 
-  /// Clears the tracked tables and their dependents in a disposable database.
+  /// Clears the tracked base tables and their dependents in a disposable database.
   Future<void> truncateTrackedTables() async {
-    final tables = trackedTables;
-    if (tables.isEmpty) throw StateError('The snapshot has no tracked tables');
+    final tracked = (_snapshot?['tables'] as Map<String, dynamic>?) ?? const {};
+    if (tracked.isEmpty) throw StateError('The snapshot has no tracked tables');
     await requireDisposable();
-    await db.execute(
-      'truncate ${tables.map(_relation).join(', ')} restart identity cascade',
-    );
+    final tables = <String>[];
+    final legacy = <String>[];
+    for (final entry in tracked.entries) {
+      switch ((entry.value as Map)['kind']) {
+        case 'table':
+          tables.add(_relation(entry.key));
+        case null:
+          legacy.add(_relation(entry.key));
+      }
+    }
+    if (legacy.isNotEmpty) {
+      final rows = await db.execute(
+        r'''
+        select name from pg_catalog.unnest($1::text[]) with ordinality as tracked(name, position)
+        left join pg_catalog.pg_class c on c.oid = pg_catalog.to_regclass(name)
+        where c.relkind in ('r', 'p') or c.oid is null order by position
+        ''',
+        parameters: [pg.TypedValue(pg.Type.textArray, legacy)],
+      );
+      tables.addAll(rows.map((row) => row.single as String));
+    }
+    if (tables.isNotEmpty) {
+      await db.execute(
+        'truncate ${tables.join(', ')} restart identity cascade',
+      );
+    }
   }
 
   /// Locks one matching row until the supplied transaction completes.
@@ -219,21 +245,33 @@ final class PostgresTestSession {
   ];
 
   /// Inserts a fixture row with bound values, preserving defaults for omitted columns.
+  /// With [returning], projections preserve exact decimals and driver-native types.
   Future<Map<String, dynamic>> insert(
     String relation,
-    Map<String, Object?> values,
-  ) async {
-    if (values.isEmpty) {
-      throw ArgumentError('Supply the fixture columns to insert.');
-    }
+    Map<String, Object?> values, {
+    Map<String, FixtureProjection>? returning,
+  }) async {
     final table = _relation(relation);
-    await requireDisposable();
+    if (returning?.isEmpty == true) {
+      throw ArgumentError('Supply the columns to return.');
+    }
     final columns = values.keys.map(_name).join(', ');
+    final input = values.isEmpty
+        ? 'default values'
+        : '($columns) select $columns from pg_catalog.jsonb_populate_record(null::$table, \$1::jsonb)';
+    final output = returning == null
+        ? 'to_jsonb(inserted)'
+        : returning.entries
+              .map((column) => column.value.select(_name(column.key)))
+              .join(', ');
+    await requireDisposable();
     final result = await db.execute(
-      'insert into $table as inserted ($columns) select $columns from jsonb_populate_record(null::$table, \$1::jsonb) returning to_jsonb(inserted)',
-      parameters: [pg.TypedValue(pg.Type.jsonb, values)],
+      'insert into $table as inserted $input returning $output',
+      parameters: [if (values.isNotEmpty) pg.TypedValue(pg.Type.jsonb, values)],
     );
-    return result.single.single as Map<String, dynamic>;
+    return returning == null
+        ? result.single.single as Map<String, dynamic>
+        : result.single.toColumnMap();
   }
 
   /// Changes matching fixture rows using their own PostgreSQL column types.
@@ -241,6 +279,7 @@ final class PostgresTestSession {
     String relation, {
     required Map<String, Object?> where,
     required Map<String, Object?> values,
+    bool exact = false,
   }) async {
     if (where.isEmpty || values.isEmpty) {
       throw ArgumentError('Supply a filter and the fields to update.');
@@ -250,8 +289,16 @@ final class PostgresTestSession {
     final assignments = [
       for (final key in values.keys) '${_name(key)} = updated.${_name(key)}',
     ].join(', ');
+    final matched = exact
+        ? ', pg_catalog.jsonb_populate_record(null::$table, \$2::jsonb) matched'
+        : '';
+    final predicates = exact
+        ? _fixturePredicates(where)
+        : r'to_jsonb(t) @> $2::jsonb';
     final result = await db.execute(
-      'update $table t set $assignments from jsonb_populate_record(null::$table, \$1::jsonb) updated where to_jsonb(t) @> \$2::jsonb',
+      'update $table t set $assignments '
+      'from pg_catalog.jsonb_populate_record(null::$table, \$1::jsonb) updated$matched '
+      'where $predicates',
       parameters: [
         pg.TypedValue(pg.Type.jsonb, values),
         pg.TypedValue(pg.Type.jsonb, where),
@@ -269,17 +316,11 @@ final class PostgresTestSession {
     if (where.isEmpty) throw ArgumentError('Supply the row filter.');
     final table = _relation(relation);
     final filter = Map<String, Object?>.of(where);
-    final predicates = [
-      for (final MapEntry(key: name, :value) in filter.entries)
-        value == null
-            ? 't.${_name(name)} is null'
-            : 't.${_name(name)} = matched.${_name(name)}',
-    ].join(' and ');
     await requireDisposable();
     final result = await db.execute(
       'delete from $table t '
       'using pg_catalog.jsonb_populate_record(null::$table, \$1::jsonb) matched '
-      'where $predicates',
+      'where ${_fixturePredicates(filter)}',
       parameters: [pg.TypedValue(pg.Type.jsonb, filter)],
     );
     return result.affectedRows;
@@ -441,6 +482,13 @@ final class DisposableJsonResponder {
     await tx.execute('drop schema ${_name(_schema)}');
   });
 }
+
+String _fixturePredicates(Map<String, Object?> filter) => [
+  for (final MapEntry(key: name, :value) in filter.entries)
+    value == null
+        ? 't.${_name(name)} is null'
+        : 't.${_name(name)} = matched.${_name(name)}',
+].join(' and ');
 
 String _name(String value) {
   if (value.isEmpty || value.contains('\u0000')) {

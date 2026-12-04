@@ -23,13 +23,17 @@ String tableSnapshotSql(
   return '''
 select jsonb_build_object('tables', jsonb_object_agg_unique(relation, definition)) from (
   select r.name as relation, jsonb_build_object(
+    'kind', case when c.relkind in ('r', 'p') then 'table'
+                 when c.relkind in ('v', 'm') then 'view'
+                 else c.relkind::text end,
     'key', (select coalesce(jsonb_agg(a.attname order by k.ord), '[]')
       from pg_index i
       join unnest(i.indkey) with ordinality as k(attnum, ord) on k.ord <= i.indnkeyatts
       join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum
       where i.indrelid = r.name::regclass and i.indisprimary),
     'columns', jsonb_agg(jsonb_build_object(
-      'name', a.attname, 'type', format_type(a.atttypid, null), 'nullable', not a.attnotnull
+      'name', a.attname, 'type', format_type(a.atttypid, null), 'nullable', not a.attnotnull,
+      'hasDefault', a.atthasdef, 'identity', a.attidentity::text, 'generated', a.attgenerated::text
     ) || coalesce(
       (select jsonb_build_object('values', jsonb_agg(e.enumlabel order by e.enumsortorder))$enumType
        from pg_enum e where e.enumtypid = a.atttypid having count(*) > 0),
@@ -43,7 +47,8 @@ select jsonb_build_object('tables', jsonb_object_agg_unique(relation, definition
          and pg_get_constraintdef(c.oid) ~ ('^CHECK [(][(]' || quote_ident(a.attname) || ${sqlLiteral(listedValues)})
        order by c.conname limit 1), '{}') order by a.attnum)) as definition
   from (values $names) as r(name)
-  join pg_attribute a on a.attrelid = r.name::regclass and a.attnum > 0 and not a.attisdropped
-  group by r.name) tables;
+  join pg_catalog.pg_class c on c.oid = r.name::regclass
+  join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+  group by r.name, c.relkind) tables;
 ''';
 }

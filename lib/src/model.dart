@@ -645,6 +645,15 @@ final class ResponseModel {
 
 const postgresEnumAnnotation = 'x-pg-enum';
 
+const rpcArgumentDeclaration = '''
+/// A supplied argument, including an explicit SQL NULL.
+final class RpcArgument<T> {
+  const RpcArgument(this.value);
+
+  final T? value;
+}
+''';
+
 String postgresEnumIdentity(Json type) =>
     jsonEncode([type['schema'], type['name']]);
 

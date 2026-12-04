@@ -76,6 +76,9 @@ final class ContractProject {
           'Expected a boolean in require_waiver_review',
         );
       }
+      if (config['table_writes'] case final value? when value is! bool) {
+        throw const FormatException('Expected a boolean in table_writes');
+      }
       if (project.acceptedBreaks case final file? when file.trim().isEmpty) {
         throw const FormatException('Expected a path in accepted_breaks');
       }
@@ -183,6 +186,7 @@ final class ContractProject {
       canonical,
       options,
       allowEmptyActors: true,
+      includeRpcArgument: _config['table_writes'] == true,
     );
     final formatter = DartFormatter(
       languageVersion: DartFormatter.latestLanguageVersion,
@@ -199,7 +203,10 @@ final class ContractProject {
             canonical,
             options,
             responseEnums: compiled.responseEnums,
-            responseEnumImport: path.basename(rpc),
+            responseEnumImport: path.posix.joinAll(
+              path.split(path.relative(rpc, from: path.dirname(tables))),
+            ),
+            tableWrites: _config['table_writes'] == true,
           ),
           tables,
         ),
