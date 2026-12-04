@@ -276,7 +276,7 @@ void _writeChecks(
     snapshot: raw.snapshot,
     options: raw.contract.options,
     driver: raw.driver,
-    database: raw.session,
+    database: () => raw.session,
     $args
   );
 
@@ -285,7 +285,7 @@ void _writeChecks(
     required Map<String, dynamic> snapshot,
     required pg_contract.ContractOptions options,
     required pg_contract.BehaviourDriver<$actor> driver,
-    pg_fixtures.PostgresTestSession? database,
+    pg_fixtures.PostgresTestSession Function()? database,
     $params
   }) => pg_contract.behaviourChecks(
     pg_contract.mergeScenarioLayers(snapshot, scenarios${hasFailures ? ', failures: failures._specs()' : ''}),
@@ -293,7 +293,7 @@ void _writeChecks(
     actors: $actor.values,
     named: (actor) => actor.wireValue,
     driver: driver,
-    query: database?.queryValue,
+    query: database == null ? null : (sql) => database().queryValue(sql),
     resolvers: resolvers,
     callerId: callerId,
     fixtures: {

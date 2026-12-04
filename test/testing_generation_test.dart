@@ -73,10 +73,16 @@ void main() {
   final merged = pg_contract.mergeScenarioLayers(${jsonEncode(snapshot)}, {
     'scenarios': {'fixtures': {'example': {'operation': 'submit.ship', 'input': <String, dynamic>{}}}, 'failures': {'submit.ship!denied#other': {'input': <String, dynamic>{}}}},
   }, failures: failures);
-  final scenarios = pg_contract.readScenarios(merged, const pg_contract.ContractOptions(
+  const options = pg_contract.ContractOptions(
     schema: 'api', callerRole: 'visitor',
     dispatcher: pg_contract.DispatcherOptions(rpc: 'submit', key: 'p_do', input: 'p_with'),
-  ));
+  );
+  final scenarios = pg_contract.readScenarios(merged, options);
+  final checks = DeskTestHarness.checksFor(
+    snapshot: ${jsonEncode(snapshot)}, options: options, driver: _NeverDriver(),
+    database: () => throw StateError('Database requested during registration'),
+  );
+  print(checks.length);
   print(scenarios.fixtures.keys.toList());
   for (final failure in scenarios.failures) {
     print([failure.id, failure.input, failure.after]);
@@ -87,6 +93,11 @@ void main() {
   print([native.nativeCode, native.error]);
   final good = DeskCallResult._(ship, (status: 200, body: {'code': 'plant'}));
   print(good.nativeCode);
+}
+
+final class _NeverDriver implements pg_contract.BehaviourDriver<DeskActor> {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 ''';
       final temp = await Directory.systemTemp.createTemp('contract-testing-');
@@ -110,6 +121,7 @@ void main() {
         '{id: 42}',
         'wrong action',
         'wrong failure action',
+        '2',
         '[example]',
         '[submit.ship!denied#other, {}, []]',
         '[submit.return!denied, {}, [example]]',
