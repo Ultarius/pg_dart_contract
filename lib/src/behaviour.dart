@@ -34,16 +34,56 @@ abstract interface class StructuralOmissionDriver {
 
 /// What a check needs to know about one operation.
 final class BehaviourFixture {
-  const BehaviourFixture(this.input, {this.vary, this.outdate});
+  const BehaviourFixture(
+    Future<Json> Function() input, {
+    this.vary,
+    this.outdate,
+  }) : _input = input,
+       _prepare = null;
+
+  /// Seeds an independent fixture for each check. Its callbacks can close over
+  /// the typed values used to construct the input.
+  const BehaviourFixture.prepare(
+    Future<PreparedBehaviourFixture> Function() prepare,
+  ) : _prepare = prepare,
+      _input = null,
+      vary = null,
+      outdate = null;
+
+  final Future<Json> Function()? _input;
+  final Future<PreparedBehaviourFixture> Function()? _prepare;
 
   /// An input that succeeds. Each call prepares new records, so checks do not meet.
-  final Future<Json> Function() input;
+  Future<Json> Function() get input =>
+      _input ?? () async => (await _prepare!()).input;
 
   /// The same key with another meaning, for an idempotent operation with a key.
   final Json Function(Json input)? vary;
 
   /// Changes what [input] was shown, for an operation that confirms a preview.
   final Future<void> Function(Json input)? outdate;
+
+  Future<PreparedBehaviourFixture> _forCheck() async {
+    if (_prepare case final prepare?) return prepare();
+    final body = await input();
+    final change = vary;
+    final expire = outdate;
+    return PreparedBehaviourFixture(
+      body,
+      vary: change == null ? null : () => change(body),
+      outdate: expire == null ? null : () => expire(body),
+    );
+  }
+}
+
+/// Input and lazy variations that belong to one run of a behaviour check.
+final class PreparedBehaviourFixture {
+  const PreparedBehaviourFixture(this.input, {this.vary, this.outdate});
+
+  /// Operation input. For a dispatcher action this is the payload inside the envelope.
+  final Json input;
+  final Json Function()? vary;
+  final Future<void> Function()? outdate;
 }
 
 final class BehaviourCheck {
@@ -219,13 +259,14 @@ final class _Checks<A extends Object> {
         });
       });
       if (repeat.key case final key?) {
-        yield _check('its $key cannot be used for something else', (
-          input,
+        yield _preparedCheck('its $key cannot be used for something else', (
+          prepared,
         ) async {
+          final input = prepared.input;
           if (input[key] == null) _fail('needs a fixture with $key');
-          final vary = fixture!.vary;
+          final vary = prepared.vary;
           if (vary == null) _fail('needs a fixture that varies its input');
-          final other = vary(input);
+          final other = vary();
           if (other[key] != input[key] ||
               jsonEncode(other) == jsonEncode(input)) {
             _fail('needs a fixture that keeps $key and changes something else');
@@ -250,12 +291,13 @@ final class _Checks<A extends Object> {
         final call = await _caller(_actor);
         _accepted(await call(input), 'with a current preview');
       });
-      yield _check('it refuses a preview that is no longer current', (
-        input,
+      yield _preparedCheck('it refuses a preview that is no longer current', (
+        prepared,
       ) async {
-        final outdate = fixture!.outdate;
+        final input = prepared.input;
+        final outdate = prepared.outdate;
         if (outdate == null) _fail('needs a fixture that outdates its input');
-        await outdate(input);
+        await outdate();
         final call = await _caller(_actor);
         await _unchanged(input, () async {
           _refused(
@@ -368,11 +410,16 @@ final class _Checks<A extends Object> {
   );
 
   BehaviourCheck _check(String name, Future<void> Function(Json input) run) =>
-      BehaviourCheck('$id: $name', () async {
-        final prepared = fixture;
-        if (prepared == null) _fail('needs a fixture');
-        await run(await prepared.input());
-      });
+      _preparedCheck(name, (prepared) => run(prepared.input));
+
+  BehaviourCheck _preparedCheck(
+    String name,
+    Future<void> Function(PreparedBehaviourFixture) run,
+  ) => BehaviourCheck('$id: $name', () async {
+    final setup = fixture;
+    if (setup == null) _fail('needs a fixture');
+    await run(await setup._forCheck());
+  });
 
   /// The actor of scenarios. An operation without roles is for callers without credentials.
   String get _scenarioActor => traits.roles == null

@@ -253,6 +253,62 @@ void main() {
     },
   );
 
+  test('prepared variations close over the input of their own check', () async {
+    final shop = _Shop();
+    final keys = <String>[];
+    final drafts = <String>[];
+    final varied = <String>[];
+    final outdated = <String>[];
+    final checks = behaviourChecks(
+      _contract(),
+      _options,
+      actors: _Actor.values,
+      named: (actor) => actor.name,
+      driver: shop,
+      fixtures: {
+        ...shop.fixtures,
+        'pay': BehaviourFixture.prepare(() async {
+          final key = shop.fresh();
+          keys.add(key);
+          return PreparedBehaviourFixture(
+            {'key': key, 'amount': '10'},
+            vary: () {
+              varied.add(key);
+              return {'key': key, 'amount': '20'};
+            },
+          );
+        }),
+        'confirm': BehaviourFixture.prepare(() async {
+          final draft = shop.fresh();
+          drafts.add(draft);
+          shop.drafts[draft] = 1;
+          return PreparedBehaviourFixture(
+            {'draft': draft, 'token': shop.token(draft)},
+            outdate: () async {
+              outdated.add(draft);
+              shop.drafts[draft] = 2;
+            },
+          );
+        }),
+      },
+    );
+    expect(keys, isEmpty);
+    expect(drafts, isEmpty);
+    final retry = checks.singleWhere(
+      (check) => check.name.startsWith('pay: its key'),
+    );
+    final stale = checks.singleWhere(
+      (check) => check.name.contains('no longer current'),
+    );
+    for (final check in [...checks, retry, stale]) {
+      await check.run();
+    }
+    expect(keys.toSet(), hasLength(6));
+    expect(drafts.toSet(), hasLength(8));
+    expect(varied, [keys[4], keys[5]]);
+    expect(outdated, [drafts[5], drafts[7]]);
+  });
+
   group('a fault fails its check:', () {
     for (final (fault, checks) in [
       (

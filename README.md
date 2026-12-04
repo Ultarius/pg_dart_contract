@@ -50,6 +50,8 @@ When tables are generated under `test/` and the RPC contract is imported with a 
 
 `truncateTrackedTables()` resets tracked base tables, skips views, and looks up relation kinds from PostgreSQL when using a snapshot saved before kinds were recorded.
 
+When a behaviour fixture seeds values that its variations also need, use `BehaviourFixture.prepare`. Return a `PreparedBehaviourFixture` with the operation input and optional `vary` and `outdate` callbacks that capture the same seed. For a dispatcher action, the fixture supplies the action payload and the check engine builds the RPC envelope. Each check prepares its own fixture. Only the key-conflict check runs `vary`, and only the stale-preview check runs `outdate`.
+
 Set `coverage_file` to check a reviewed waiver file on live and offline runs. Generation removes resolved waivers and requires an explicit reason for every remaining gap. Use `require_waiver_review: true` to require an owner, issue/review tag, or expiry. Set `accepted_breaks` to a separate file for exact compatibility waivers against the selected baseline. See the [release gates](doc/operations.md#consumer-release-gates).
 
 The runner infers supported named composite and table return shapes from the catalog. It derives integer bounds from SQL types, unwraps domains for their base types and nullability, and shares generated response enums with table readers by PostgreSQL enum identity. An explicit `NOT NULL` domain makes a standalone composite field required and non-nullable in the inferred contract. Use optional `declarations` for dynamic JSON and extra wire assertions such as narrower bounds or regexes.
