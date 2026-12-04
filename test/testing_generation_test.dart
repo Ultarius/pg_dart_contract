@@ -66,16 +66,16 @@ void main() {
   try { _inputFor(DeskOperation.submitReturn, ship); } on ArgumentError { print('wrong action'); }
   final failures = DeskFailures(
     submitShip: SubmitShipFailures(denied: FailureCase.call(ship)),
-    submitReturn: SubmitReturnFailures(denied: const FailureCase.spec(pgContract.FailureSpec(after: ['example']))),
+    submitReturn: SubmitReturnFailures(denied: const FailureCase.spec(pg_contract.FailureSpec(after: ['example']))),
   )._specs();
   try { SubmitReturnFailures(denied: FailureCase.call(ship))._specs(); }
   on ArgumentError { print('wrong failure action'); }
-  final merged = pgContract.mergeScenarioLayers(${jsonEncode(snapshot)}, {
+  final merged = pg_contract.mergeScenarioLayers(${jsonEncode(snapshot)}, {
     'scenarios': {'fixtures': {'example': {'operation': 'submit.ship', 'input': <String, dynamic>{}}}, 'failures': {'submit.ship!denied#other': {'input': <String, dynamic>{}}}},
   }, failures: failures);
-  final scenarios = pgContract.readScenarios(merged, const pgContract.ContractOptions(
+  final scenarios = pg_contract.readScenarios(merged, const pg_contract.ContractOptions(
     schema: 'api', callerRole: 'visitor',
-    dispatcher: pgContract.DispatcherOptions(rpc: 'submit', key: 'p_do', input: 'p_with'),
+    dispatcher: pg_contract.DispatcherOptions(rpc: 'submit', key: 'p_do', input: 'p_with'),
   ));
   print(scenarios.fixtures.keys.toList());
   for (final failure in scenarios.failures) {
