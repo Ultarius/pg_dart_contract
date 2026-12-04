@@ -172,7 +172,7 @@ T _single<T>(List<T> rows, String table, List<(String, String)> filters) =>
                   ? column.dartType.split('.').last
                   : column.enumName == null
                   ? column.writeType
-                  : '_tables.${column.dartType}',
+                  : 'pgTables.${column.dartType}',
               value: column.fixtureValue(column.name),
             ),
     ];
