@@ -19,8 +19,10 @@ typedef _Json = Map<String, dynamic>;
 /// A checked-in generation configuration. Connection credentials are supplied
 /// separately, normally by DATABASE_URL.
 final class ContractProject {
-  ContractProject._(this.name, this.directory, this._config)
-    : snapshot = _config['snapshot'] as String? ?? 'db/contract.snapshot.json',
+  ContractProject._(this.name, File configFile, this._config)
+    : configPath = configFile.path,
+      directory = configFile.parent.path,
+      snapshot = _config['snapshot'] as String? ?? 'db/contract.snapshot.json',
       outputDirectory = _outputDirectory(_config),
       outputPrefix =
           _config['output_prefix'] as String? ??
@@ -41,6 +43,7 @@ final class ContractProject {
   static List<ContractProject> parse(
     String source, {
     required String configPath,
+    String? Function(String directory)? packageNameAt,
   }) {
     final file = File(configPath).absolute;
     final config = _object(loadYaml(source), file.path);
@@ -48,7 +51,8 @@ final class ContractProject {
     if (targets == null) {
       return [
         _target(
-          config['name'] as String? ?? _defaultName(file, config),
+          config['name'] as String? ??
+              _defaultName(file, config, packageNameAt),
           file,
           config,
         ),
@@ -69,7 +73,7 @@ final class ContractProject {
 
   static ContractProject _target(String name, File file, _Json config) {
     try {
-      final project = ContractProject._(name, file.parent.path, config);
+      final project = ContractProject._(name, file, config);
       if (!RegExp(r'^[A-Za-z0-9_]+$').hasMatch(project.outputPrefix)) {
         throw const FormatException('Expected an identifier in output_prefix');
       }
@@ -107,6 +111,12 @@ final class ContractProject {
       if (project.acceptedBreaks case final file? when file.trim().isEmpty) {
         throw const FormatException('Expected a path in accepted_breaks');
       }
+      if (project.compatibilityBaseline case final base?
+          when base.trim().isEmpty) {
+        throw const FormatException(
+          'Expected a Git ref in compatibility_baseline',
+        );
+      }
       return project;
     } on TypeError {
       throw FormatException('Invalid configuration for $name in ${file.path}');
@@ -114,6 +124,7 @@ final class ContractProject {
   }
 
   final String name;
+  final String configPath;
   final String directory;
   final String snapshot;
   final String outputDirectory;
@@ -131,6 +142,8 @@ final class ContractProject {
           : null);
   String? get coverageFile => _config['coverage_file'] as String?;
   String? get acceptedBreaks => _config['accepted_breaks'] as String?;
+  String? get compatibilityBaseline =>
+      _config['compatibility_baseline'] as String?;
 
   Iterable<String> get artifactPaths => [
     snapshot,
@@ -304,7 +317,7 @@ final class ContractProject {
     List<CompatibilityIssue> issues,
   ) async {
     final location = acceptedBreaks;
-    final waivers = <(String, String), bool>{};
+    final waivers = <String, bool>{};
     var valid = true;
     if (location != null) {
       final saved = await _readObject(file(location));
@@ -313,47 +326,40 @@ final class ContractProject {
       }
       final now = DateTime.now();
       for (final entry in saved['breaks'] as List) {
-        if (entry
-            case {
-              'operation': final String operation,
-              'message': final String message,
-            }
-            when operation.trim().isNotEmpty && message.trim().isNotEmpty) {
-          final key = (operation, message);
-          if (waivers.containsKey(key)) {
+        if (entry case {'fingerprint': final String fingerprint}
+            when RegExp(r'^v1:[0-9a-f]{64}$').hasMatch(fingerprint)) {
+          if (waivers.containsKey(fingerprint)) {
             throw FormatException(
-              'Duplicate compatibility waiver in $location: $operation: $message',
+              'Duplicate compatibility waiver in $location: $fingerprint',
             );
           }
           final problem = waiverReviewProblem(entry, now);
-          waivers[key] = problem == null;
+          waivers[fingerprint] = problem == null;
           if (problem != null) {
-            stderr.writeln('$location: $operation: $message $problem.');
+            stderr.writeln('$location: $fingerprint $problem.');
             valid = false;
           }
         } else {
           throw FormatException(
-            'Expected an operation and exact message in $location',
+            'Expected a compatibility fingerprint in $location. Run compat to see the fingerprint for each issue.',
           );
         }
       }
     }
-    final present = {
-      for (final issue in issues) (issue.operation, issue.message),
-    };
-    for (final (operation, message) in waivers.keys.toSet().difference(
-      present,
-    )) {
+    final present = {for (final issue in issues) ?issue.fingerprint};
+    for (final fingerprint in waivers.keys.toSet().difference(present)) {
       stderr.writeln(
-        '$location: compatibility waiver is obsolete for $operation: $message',
+        '$location: compatibility waiver is obsolete for $fingerprint',
       );
       valid = false;
     }
     for (final issue in issues) {
-      if (waivers[(issue.operation, issue.message)] == true) {
+      final fingerprint = issue.fingerprint;
+      if (waivers[fingerprint] == true) {
         stdout.writeln('$name: waived $issue');
       } else {
         stderr.writeln('$name: $issue');
+        if (fingerprint != null) stderr.writeln('  fingerprint: $fingerprint');
         valid = false;
       }
     }
@@ -399,19 +405,27 @@ Future<_Json> _readObject(File file) async =>
 String _outputDirectory(_Json config) =>
     config['out_dir'] as String? ?? 'lib/generated';
 
-String _defaultName(File configFile, _Json config) {
+String _defaultName(
+  File configFile,
+  _Json config,
+  String? Function(String directory)? packageNameAt,
+) {
   final directory = configFile.parent.path;
-  final pubspec =
-      _owningPubspec(
-        path.normalize(path.join(directory, _outputDirectory(config))),
-      ) ??
-      _owningPubspec(directory);
-  if (pubspec == null) {
+  final lookup = packageNameAt ?? _localPackageName;
+  final name =
+      lookup(path.normalize(path.join(directory, _outputDirectory(config)))) ??
+      lookup(directory);
+  if (name == null) {
     throw FormatException(
       'Set name or add a pubspec.yaml for ${configFile.path}',
     );
   }
-  return _packageName(pubspec);
+  return name;
+}
+
+String? _localPackageName(String directory) {
+  final pubspec = _owningPubspec(directory);
+  return pubspec == null ? null : _packageName(pubspec);
 }
 
 File? _owningPubspec(String directory) {

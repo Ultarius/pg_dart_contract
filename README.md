@@ -32,7 +32,7 @@ dart run pg_dart_contract check --offline
 dart run pg_dart_contract compat --base origin/main
 ```
 
-`generate` discovers and validates the contract in a read-only database transaction, then writes the snapshot and Dart files. `check` performs the same compilation and exits nonzero on drift. `check --offline` recompiles from the saved snapshot and needs no database URL. `compat --base` accepts a saved JSON snapshot or a Git revision and compares it with the current saved snapshot.
+`generate` discovers and validates the contract in a read-only database transaction, then writes the snapshot and Dart files. `check` performs the same compilation and exits nonzero on drift. `check --offline` recompiles from the saved snapshot and needs no database URL. `compat --base` accepts a saved JSON snapshot or a Git revision and compares it with the current saved snapshot. With no flag, `compat` uses each target's `compatibility_baseline` Git ref.
 
 Paths are relative to the YAML file. The snapshot defaults to `db/contract.snapshot.json`, and RPC bindings go to `lib/generated`. `output_prefix` or `name` supplies the filename prefix and derived Dart class names such as `BoxOfficeRpc`, `BoxOfficeTables`, `BoxOfficeActor`, and `BoxOfficeError`. By default, a single target takes its name from the owning pubspec and multi-target projects use the target keys. Supply `name` for a standalone config without a pubspec. `strict_numbers` and `require_declared_errors` default to true. Projects can opt into tolerant response enum decoding with `unknown_response_enums: true`.
 
@@ -60,7 +60,11 @@ Dispatcher targets can pass their existing `scenarioSnapshot` overlay and supply
 
 An all-target `check` or `check --offline` reports orphaned `.g.dart` files that carry the package's generated header. Remove old files when moving or removing an output. A `--target` check handles only the selected artifacts.
 
-Set `coverage_file` to check a reviewed waiver file on live and offline runs. Generation removes resolved waivers and requires an explicit reason for every remaining gap. Use `require_waiver_review: true` to require an owner, issue/review tag, or expiry. Set `accepted_breaks` to a separate file for exact compatibility waivers against the selected baseline. See the [release gates](doc/operations.md#consumer-release-gates).
+Set `coverage_file` to check a reviewed waiver file on live and offline runs. Generation removes resolved waivers and requires an explicit reason for every remaining gap. Use `require_waiver_review: true` to require an owner, issue/review tag, or expiry. Set `accepted_breaks` to a separate file for waivers keyed by the compatibility fingerprints printed by `compat` against the selected baseline. See the [release gates](doc/operations.md#consumer-release-gates).
+
+`generateDartCompatibilityMocks` turns concrete response enum additions into a test-only Dart class with one required response stub per issue. Pass the current issues to the generated `verify` method. It rejects missing and obsolete fingerprints before it validates each stub against the candidate contract and checks the exact new label. The consumer exercises the mock with the old client and asserts its behavior.
+
+Import `package:pg_dart_contract/compatibility_testing.dart` to load a Git baseline for Dart proofs. `CompatibilityBaseline.load(project)` resolves `compatibility_baseline`, `compareSaved()` reads the working-tree snapshot, and `withProbe(...)` executes the historical generated client in a temporary directory. When the client imports `RpcCall` from its package, the probe extracts that file from the same commit and gives Dart an isolated package config. Fetch the baseline commit in shallow CI checkouts.
 
 The runner infers supported named composite and table return shapes from the catalog. It derives integer bounds from SQL types, unwraps domains for their base types and nullability, and shares generated response enums with table readers by PostgreSQL enum identity. An explicit `NOT NULL` domain makes a standalone composite field required and non-nullable in the inferred contract. Use optional `declarations` for dynamic JSON and extra wire assertions such as narrower bounds or regexes.
 

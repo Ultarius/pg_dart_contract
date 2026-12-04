@@ -105,11 +105,11 @@ caller_role: visitor
 snapshot: current.json
 accepted_breaks: accepted_breaks.json
 ''');
-      Map<String, dynamic> snapshot(String type) =>
-          contract({'type': type})
+      Map<String, dynamic> snapshot(List<String> values) =>
+          contract({'type': 'string', 'enum': values})
             ..['operationErrors'] = {'status': <String>[]};
-      final previous = snapshot('string');
-      final current = snapshot('boolean');
+      final previous = snapshot(['open']);
+      final current = snapshot(['open', 'waitlisted']);
       final baseline = File('${directory.path}/release.json');
       final candidate = File('${directory.path}/current.json');
       await baseline.writeAsString(encodeSnapshot(previous));
@@ -135,25 +135,45 @@ accepted_breaks: accepted_breaks.json
           ], workingDirectory: directory.path);
 
       final entry = {
-        'operation': issue.operation,
-        'message': issue.message,
-        'reason': 'Supported during an approved migration.',
+        'fingerprint': issue.fingerprint,
+        'reason': 'The released client handles waitlisted.',
         'owner': 'mobile-team',
       };
       await writeWaivers([]);
       expect(await project.checkCompatibility('release.json', issues), isFalse);
+      final unapproved = await compat();
+      expect(unapproved.exitCode, 1);
+      expect(unapproved.stderr, contains('fingerprint: ${issue.fingerprint}'));
+      await writeWaivers([
+        {...entry, 'operation': issue.operation, 'message': issue.message}
+          ..remove('fingerprint'),
+      ]);
+      await expectLater(
+        project.checkCompatibility('release.json', issues),
+        throwsFormatException,
+      );
       await writeWaivers([
         {...entry, 'expires': '2000-01-01'},
       ]);
       expect(await project.checkCompatibility('release.json', issues), isFalse);
       await writeWaivers([
-        {...entry, 'message': 'Different issue'},
+        {...entry, 'fingerprint': 'v1:${'0' * 64}'},
       ]);
       expect(await project.checkCompatibility('release.json', issues), isFalse);
       await writeWaivers([entry]);
       final result = await compat();
       expect(result.exitCode, 0, reason: '${result.stderr}');
       expect(result.stdout, contains('waived $issue'));
+
+      await candidate.writeAsString(
+        encodeSnapshot(snapshot(['open', 'waitlisted', 'held'])),
+      );
+      final expanded = await compat();
+      expect(expanded.exitCode, 1);
+      expect(expanded.stdout, contains('waived $issue'));
+      expect(expanded.stderr, contains('does not accept "held"'));
+      expect(expanded.stderr, isNot(contains('does not accept "waitlisted"')));
+
       expect(await project.checkCompatibility('release.json', []), isFalse);
       await expectLater(
         project.checkCompatibility('different-release.json', issues),

@@ -92,19 +92,95 @@ void main() {
       _snapshot(),
       _snapshot(breaking: true),
       _options,
-    ).map((issue) => issue.toString()).toList();
+    );
+    final identifiers = issues.map((issue) => issue.fingerprint).toSet();
+    expect(identifiers, isNot(contains(null)));
+    expect(identifiers, hasLength(issues.length));
     expect(
-      issues,
+      issues.map((issue) => issue.toString()),
       containsAll([
         'retired: RPC removed or caller lost EXECUTE',
         'act.refund: operation removed',
         'act: request argument secret added as required',
         'act.book: request.note may be missing but is required',
-        'act.book: request.slot enum or constant does not accept all produced values',
+        'act.book: request.slot enum or constant does not accept "pm"',
         'act.book: response.reference may be missing but is required',
-        'act.book: response.phase enum or constant does not accept all produced values',
+        'act.book: response.phase enum or constant does not accept "waitlisted"',
         'act.book: error taken HTTP status changed from 409 to 422',
         'act.book: error stale removed',
+      ]),
+    );
+    final removed = issues.singleWhere(
+      (issue) => issue.change!.kind == 'enum_value_removed',
+    );
+    expect(removed.change!.before, ['pm']);
+    expect(removed.change!.after, isNull);
+  });
+
+  test(
+    'response enum additions have independent fingerprints across baselines',
+    () {
+      Map<String, dynamic> statuses(List<String> labels) =>
+          contract({'type': 'string', 'enum': labels});
+      final baseline = statuses(['open']);
+      final reviewed = contractCompatibility(
+        baseline,
+        statuses(['open', 'waitlisted']),
+        options,
+      ).single;
+      expect(reviewed.change!.toJson(), {
+        'operation': 'status',
+        'kind': 'enum_value_added',
+        'path': ['response', 'enum'],
+        'before': null,
+        'after': ['waitlisted'],
+      });
+
+      final expanded = contractCompatibility(
+        baseline,
+        statuses(['held', 'waitlisted', 'open']),
+        options,
+      );
+      expect(expanded, hasLength(2));
+      final stillOpen = expanded
+          .where((issue) => issue.fingerprint != reviewed.fingerprint)
+          .single;
+      expect(stillOpen.change!.after, ['held']);
+      final moving = contractCompatibility(
+        statuses(['open', 'confirmed']),
+        statuses(['confirmed', 'waitlisted', 'open']),
+        options,
+      ).single;
+      expect(moving.fingerprint, reviewed.fingerprint);
+    },
+  );
+
+  test('structured property paths keep identical diagnostics distinct', () {
+    Map<String, dynamic> shape(String type) => contract({
+      'type': 'object',
+      'properties': {
+        'a.b': {'type': type},
+        'a': {
+          'type': 'object',
+          'properties': {
+            'b': {'type': type},
+          },
+        },
+      },
+    });
+    final issues = contractCompatibility(
+      shape('string'),
+      shape('integer'),
+      options,
+    );
+    expect(issues, hasLength(2));
+    expect(issues.map((issue) => issue.message).toSet(), hasLength(1));
+    expect(issues.map((issue) => issue.fingerprint).toSet(), hasLength(2));
+    expect(
+      issues.map((issue) => issue.change!.path),
+      unorderedEquals([
+        ['response', 'properties', 'a', 'properties', 'b', 'type'],
+        ['response', 'properties', 'a.b', 'type'],
       ]),
     );
   });
@@ -240,7 +316,7 @@ void main() {
             'enum': ['ok', 'x'],
           },
         ),
-        ['response enum or constant does not accept all produced values'],
+        ['response enum or constant does not accept "x"'],
       );
       expect(
         compare(
@@ -274,6 +350,35 @@ void main() {
       expect(compare(dense('string'), dense('string')), isEmpty);
       expect(compare(dense('string'), dense('integer')), hasLength(12));
     });
+
+    test(
+      'fingerprints include bound values and referenced constraint bodies',
+      () {
+        CompatibilityIssue changing(
+          Map<String, dynamic> previous,
+          Map<String, dynamic> current,
+        ) => contractCompatibility(
+          contract(previous),
+          contract(current),
+          options,
+        ).single;
+
+        final before = {'type': 'string', 'maxLength': 10};
+        final first = changing(before, {'type': 'string', 'maxLength': 11});
+        final second = changing(before, {'maxLength': 12, 'type': 'string'});
+        expect(first.message, second.message);
+        expect(first.fingerprint, isNot(second.fingerprint));
+        expect(second.change!.path, ['response', 'maxLength']);
+        expect(second.change!.before, 10);
+        expect(second.change!.after, 12);
+
+        final text = changing(choice(), choice(type: 'string'));
+        final number = changing(choice(), choice(type: 'integer'));
+        expect(text.message, number.message);
+        expect(text.fingerprint, isNot(number.fingerprint));
+        expect(text.change!.path, ['response', 'oneOf']);
+      },
+    );
   });
 
   test('compares the SQL type of an undeclared response', () {
@@ -335,6 +440,39 @@ void main() {
     test('may be declared later', () {
       expect(compare(null, ['taken']), isEmpty);
       expect(compare([], ['taken']), ['error taken added']);
+    });
+
+    test('infrastructure errors track each status separately', () {
+      final snapshot = declaring([]);
+      ContractOptions accepting(Set<int> statuses) => ContractOptions(
+        schema: 'example',
+        callerRole: 'visitor',
+        errors: ErrorOptions(
+          enumName: 'StatusError',
+          infrastructure: {'42501': statuses},
+        ),
+      );
+      final old = accepting({401, 403});
+      List<CompatibilityIssue> issues(Set<int> statuses) =>
+          contractCompatibility(
+            snapshot,
+            snapshot,
+            accepting(statuses),
+            previousOptions: old,
+          );
+      final reviewed = issues({401, 409}).singleWhere(
+        (issue) => issue.change!.kind == 'infrastructure_status_added',
+      );
+      final expanded = issues({401, 409, 422});
+      expect(expanded, hasLength(3));
+      expect(
+        expanded.map((issue) => issue.fingerprint),
+        contains(reviewed.fingerprint),
+      );
+      expect(
+        expanded.map((issue) => (issue.change!.before, issue.change!.after)),
+        unorderedEquals([(403, null), (null, 409), (null, 422)]),
+      );
     });
   });
 
@@ -410,7 +548,8 @@ void main() {
 
     test('have to stay where they are', () {
       expect(compare(cards(['note']), options: nested(children: ['items'])), [
-        'status: node group holds its nodes elsewhere, which requires review',
+        'status: node group holds its nodes elsewhere, which requires review (added items)',
+        'status: node group holds its nodes elsewhere, which requires review (removed children)',
       ]);
       expect(compare(cards(['note']), options: options), [
         'status: nested nodes are no longer declared',

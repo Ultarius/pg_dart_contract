@@ -153,7 +153,7 @@ Plantera in `flutter_tree_nursery` is the first reference consumer. TradeProof f
 | Schema and artifact drift | Run `dart run pg_dart_contract check` against migrated PostgreSQL and `dart run pg_dart_contract check --offline` against checked-in artifacts. Both must pass, with no drift or unwaived gaps. Live discovery must also resolve every detected orphan failure site. |
 | Wire compatibility | Run `dart run pg_dart_contract compat --base RELEASE_TAG` against the oldest client release the API still accepts. Every reported change needs a matching current waiver. Run consumer `dart analyze` and `flutter test` separately to catch Dart source changes. |
 | Live database authority | Run `dart test` against an isolated, marked PostgreSQL database and real PostgREST through the deployment proxy. Require a successful target handshake before destructive tests and an empty `unexercised` set built from live calls. Use `options: {strictRowChanges: true}` for write fixtures, send invalid input directly to PostgREST, and use `raceOnRow` on contended writes. Assert the real proxy's expected error behavior explicitly. |
-| Waiver hygiene | Commit `coverage_file` and `accepted_breaks.json`. Every waiver needs the exact reported gap or compatibility change, a human reason, and an `owner`, `review` tag, or `expires` date. CI rejects expired or obsolete waivers. |
+| Waiver hygiene | Commit `coverage_file` and `accepted_breaks.json`. Every waiver needs the exact reported gap or compatibility fingerprint, a human reason, and an `owner`, `review` tag, or `expires` date. CI rejects expired or obsolete waivers. |
 
 ```yaml
 coverage_file: coverage.json
@@ -164,16 +164,15 @@ options:
   strictRowChanges: true
 ```
 
-The coverage file keeps its `aspects` list and its `gaps` map indexed by operation and aspect. Each gap waiver holds `gap`, `reason`, and review metadata. The compatibility file names the exact value passed as `--base`. Each entry matches the exact operation and message reported by `compat`.
+The coverage file keeps its `aspects` list and its `gaps` map indexed by operation and aspect. Each gap waiver holds `gap`, `reason`, and review metadata. The compatibility file names the exact value passed as `--base`. Each entry uses the versioned `fingerprint` printed by `compat`. The fingerprint identifies the operation, change kind, structured path, and before and after values. A second enum label gets a separate fingerprint even when both labels change the same field.
 
 ```json
 {
   "base": "mobile-v2.4.0",
   "breaks": [
     {
-      "operation": "legacy_status",
-      "message": "RPC removed or caller lost EXECUTE",
-      "reason": "The staged retirement was approved in API-214.",
+      "fingerprint": "<fingerprint printed by compat>",
+      "reason": "The shipped client displays its unknown-status fallback for this label.",
       "review": "API-214",
       "expires": "2027-03-31"
     }
@@ -181,7 +180,9 @@ The coverage file keeps its `aspects` list and its `gaps` map indexed by operati
 }
 ```
 
-Use an empty `breaks` array when there are no waivers. Expiry is inclusive through the named UTC day. Remove a compatibility waiver when its change is resolved or the oldest supported client moves to a new baseline. A target removed from the project config fails compatibility.
+Use an empty `breaks` array when there are no waivers. Review any existing message-only entries against the exact changes before recording fingerprints. Expiry is inclusive through the named UTC day. Remove a compatibility waiver when its change is resolved or the oldest supported client moves to a new baseline. A target removed from the project config fails compatibility.
+
+For Dart response proofs, set `compatibility_baseline` to the oldest supported Git ref and fetch it in CI. Load it with `CompatibilityBaseline.load(project)` and pass the issues from `compareSaved()` to the generated mock verifier. Synthetic tests can use `compare(candidate)` with an in-memory change. Keep that fixture separate from the release gate, which reads the checked-in candidate from disk. The isolated probe covers generated calls and decoding. Use consumer UI tests for the screens and widgets that display unknown values.
 
 ### Consumer adoption and 1.0
 

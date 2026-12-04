@@ -13,6 +13,7 @@ export 'src/generator.dart' hide DartContractArtifacts, compileDartArtifacts;
 export 'src/adapters.dart' hide listedValues, sqlLiteral;
 export 'src/behaviour.dart';
 export 'src/compatibility.dart';
+export 'src/compatibility_mocks.dart';
 export 'src/coverage.dart' show contractGaps, syncCoverageFile;
 export 'src/operations.dart' show Operation, readOperations;
 export 'src/traits.dart' show Confirms, Repeat, Traits, readActors, readTraits;

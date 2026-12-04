@@ -5,6 +5,7 @@ import 'package:args/args.dart';
 import 'package:path/path.dart' as path;
 import 'package:pg_dart_contract/pg_dart_contract.dart';
 import 'package:pg_dart_contract/project.dart';
+import 'package:pg_dart_contract/src/compatibility_git.dart';
 
 Future<void> main(List<String> arguments) async {
   final parser = ArgParser()
@@ -13,13 +14,13 @@ Future<void> main(List<String> arguments) async {
     ..addFlag('help', abbr: 'h', negatable: false)
     ..addCommand('generate')
     ..addCommand('check', ArgParser()..addFlag('offline', negatable: false))
-    ..addCommand('compat', ArgParser()..addOption('base', mandatory: true));
+    ..addCommand('compat', ArgParser()..addOption('base'));
   try {
     final args = parser.parse(arguments);
     if (args.flag('help') || (args.command == null && arguments.isEmpty)) {
       stdout.writeln(
         'dart run pg_dart_contract [--config FILE] [--target NAME] '
-        'generate | check [--offline] | compat --base REF_OR_FILE',
+        'generate | check [--offline] | compat [--base REF_OR_FILE]',
       );
       return;
     }
@@ -36,9 +37,26 @@ Future<void> main(List<String> arguments) async {
       (project) => target == null || project.name == target,
     );
     if (command.name == 'compat') {
-      await _compat(configured, projects, command.option('base')!, config);
-      if (projects.isEmpty && exitCode == 0) {
-        throw FormatException('Unknown target $target');
+      if (command.option('base') case final base?) {
+        await _compat(configured, projects, base);
+        if (projects.isEmpty && exitCode == 0) {
+          throw FormatException('Unknown target $target');
+        }
+      } else {
+        if (projects.isEmpty) throw FormatException('Unknown target $target');
+        final byBase = <String, List<ContractProject>>{};
+        for (final project in projects) {
+          final base = project.compatibilityBaseline;
+          if (base == null) {
+            throw FormatException(
+              'Set compatibility_baseline or pass --base for ${project.name}',
+            );
+          }
+          (byBase[base] ??= []).add(project);
+        }
+        for (final entry in byBase.entries) {
+          await _compat(configured, entry.value, entry.key);
+        }
       }
       return;
     }
@@ -145,7 +163,6 @@ Future<void> _compat(
   List<ContractProject> configured,
   Iterable<ContractProject> selected,
   String base,
-  String config,
 ) async {
   final local = File(base);
   if (await local.exists()) {
@@ -156,26 +173,10 @@ Future<void> _compat(
     return;
   }
   final anchor = configured.first;
-  final revision = (await _git(anchor, [
-    'rev-parse',
-    '--verify',
-    '--end-of-options',
-    '$base^{commit}',
-  ])).trim();
-  final prefix = (await _git(anchor, ['rev-parse', '--show-prefix'])).trim();
-  final configObject = _object(revision, prefix, path.basename(config));
-  final hasConfig = await Process.run('git', [
-    'cat-file',
-    '-e',
-    configObject,
-  ], workingDirectory: anchor.directory);
+  final tree = await CompatibilityGitTree.resolve(anchor, base);
   final previous = {
-    if (hasConfig.exitCode == 0)
-      for (final project in ContractProject.parse(
-        await _git(anchor, ['show', configObject]),
-        configPath: config,
-      ))
-        project.name: project,
+    for (final project in await tree.projects(anchor.configPath))
+      project.name: project,
   };
   final removed = previous.keys.toSet().difference(
     configured.map((project) => project.name).toSet(),
@@ -186,10 +187,9 @@ Future<void> _compat(
   }
   for (final project in selected) {
     final baselineProject = previous[project.name] ?? project;
-    final baseline = await _git(project, [
-      'show',
-      _object(revision, prefix, baselineProject.snapshot),
-    ]);
+    final baseline = await tree.read(
+      baselineProject.file(baselineProject.snapshot).path,
+    );
     await _compare(project, baseline, baselineProject, base);
   }
 }
@@ -214,21 +214,4 @@ Future<void> _compare(
     project.artifacts(candidate);
     if (!await project.checkCoverage(candidate, update: false)) exitCode = 1;
   }
-}
-
-String _object(String revision, String prefix, String file) {
-  final relative = path.posix.normalize('$prefix${file.replaceAll(r'\', '/')}');
-  return '$revision:$relative';
-}
-
-Future<String> _git(ContractProject project, List<String> args) async {
-  final result = await Process.run(
-    'git',
-    args,
-    workingDirectory: project.directory,
-  );
-  if (result.exitCode != 0) {
-    throw FormatException((result.stderr as String).trim());
-  }
-  return result.stdout as String;
 }
