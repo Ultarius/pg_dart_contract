@@ -78,6 +78,44 @@ require_waiver_review: true
     },
   );
 
+  test('waivers need review fields unless a project turns that off', () async {
+    final directory = await Directory.systemTemp.createTemp('contract-review-');
+    addTearDown(() => directory.delete(recursive: true));
+    final snapshot = contract({'type': 'string'})
+      ..['actors'] = ['anonymous']
+      ..['operationErrors'] = {'status': <String>[]};
+
+    Future<bool> syncWith(String review) async {
+      final project = ContractProject.parse('''
+name: example
+api_schema: example
+caller_role: visitor
+coverage_file: reviewed.json
+$review
+''', configPath: '${directory.path}/pg_dart_contract.yaml').single;
+      final gap = contractGaps(snapshot, project.options)['status']!['traits']!;
+      await project
+          .file('reviewed.json')
+          .writeAsString(
+            encodeSnapshot({
+              'aspects': ['errors', 'input', 'output', 'scenarios', 'traits'],
+              'gaps': {
+                'status': {
+                  'traits': {
+                    'gap': gap,
+                    'reason': 'Covered by the login test.',
+                  },
+                },
+              },
+            }),
+          );
+      return project.sync(project.artifacts(snapshot), update: true);
+    }
+
+    expect(await syncWith(''), isFalse);
+    expect(await syncWith('require_waiver_review: false'), isTrue);
+  });
+
   test('waiver expiry includes the named UTC day across offsets', () {
     const waiver = {'reason': 'Reviewed.', 'expires': '2028-02-29'};
     expect(
@@ -504,13 +542,166 @@ targets:
         true,
       ]);
       expect(projects.first.databaseUrlEnvironment, 'FIRST_DATABASE_URL');
-      expect(projects.last.databaseUrlEnvironment, 'DATABASE_URL');
+      expect(projects.last.databaseUrlEnvironment, 'SECOND_DATABASE_URL');
       expect(
         projects.first.file(projects.first.snapshot).absolute.uri.path,
         endsWith('/conf/db/first.json'),
       );
     },
   );
+
+  test('each target reads its own database variable by default', () {
+    String variable(String targets, {String root = ''}) =>
+        ContractProject.parse('''
+api_schema: api
+caller_role: visitor
+$root
+targets:
+$targets
+''', configPath: 'pg_dart_contract.yaml').first.databaseUrlEnvironment;
+
+    expect(variable('  plantera: {}'), 'PLANTERA_DATABASE_URL');
+    expect(variable('  boxOffice: {}'), 'BOX_OFFICE_DATABASE_URL');
+    expect(
+      variable('  box-office: {output_prefix: box_office}'),
+      'BOX_OFFICE_DATABASE_URL',
+    );
+    expect(variable('  v2Api: {}'), 'V2_API_DATABASE_URL');
+    expect(
+      variable('  plantera: {}', root: 'database_url_env: SHARED_URL'),
+      'SHARED_URL',
+    );
+    expect(
+      variable(
+        '  plantera: {database_url_env: OWN_URL}',
+        root: 'database_url_env: SHARED_URL',
+      ),
+      'OWN_URL',
+    );
+    expect(
+      ContractProject.parse('''
+name: single
+api_schema: api
+caller_role: visitor
+''', configPath: 'pg_dart_contract.yaml').single.databaseUrlEnvironment,
+      'DATABASE_URL',
+    );
+  });
+
+  test('class_prefix names the Dart types apart from the file names', () {
+    final project = ContractProject.parse('''
+api_schema: api
+caller_role: visitor
+targets:
+  tradeproof:
+    output_prefix: api
+    class_prefix: TradeProof
+    coverage_file: gaps.json
+    options: {tablesClass: LedgerTables}
+''', configPath: 'pg_dart_contract.yaml').single;
+    expect(project.outputPrefix, 'api');
+    expect(project.classPrefix, 'TradeProof');
+    expect(project.rpcArtifact, endsWith('api_contract.g.dart'));
+    expect(project.options.rpcClass, 'TradeProofRpc');
+    expect(project.options.actorEnum, 'TradeProofActor');
+    expect(project.options.errors?.enumName, 'TradeProofError');
+    expect(project.options.tablesClass, 'LedgerTables');
+
+    final source = project.artifacts(
+      contract({'type': 'string'})..['actors'] = ['visitor'],
+    )[project.rpcArtifact];
+    expect(source, contains('enum TradeProofOperation'));
+    expect(source, isNot(contains('ApiOperation')));
+
+    for (final invalid in ['tradeProof', 'Trade_Proof', '', '1Trade']) {
+      expect(
+        () => ContractProject.parse('''
+name: example
+api_schema: api
+caller_role: visitor
+class_prefix: "$invalid"
+''', configPath: 'pg_dart_contract.yaml'),
+        throwsFormatException,
+        reason: 'Rejected class_prefix $invalid',
+      );
+    }
+  });
+
+  test('a dispatcher input class follows the prefix unless named', () {
+    ContractOptions options(String dispatcher, {String root = ''}) =>
+        ContractProject.parse('''
+name: box_office
+$root
+api_schema: api
+caller_role: visitor
+options:
+  dispatcher: {rpc: submit, key: p_action, input: p_input$dispatcher}
+''', configPath: 'pg_dart_contract.yaml').single.options;
+
+    expect(options('').dispatcher?.inputClass, 'BoxOfficeAction');
+    expect(
+      options('', root: 'class_prefix: TradeProof').dispatcher?.inputClass,
+      'TradeProofAction',
+    );
+    expect(
+      options(', inputClass: OrderAction').dispatcher?.inputClass,
+      'OrderAction',
+    );
+  });
+
+  test('targets add to shared options instead of replacing them', () {
+    final [first, second, third] = ContractProject.parse('''
+api_schema: api
+caller_role: visitor
+audit_roles: [visitor]
+options:
+  strictRowChanges: true
+  dispatcher: {rpc: submit, key: p_action, input: p_input}
+  nestedNodes:
+    declaredIn: screenNodes
+    response: resolve_route
+    list: body
+    recurse: {panel: children}
+targets:
+  first:
+    options:
+      dispatcher: {inputClass: FirstAction}
+  second:
+    audit_roles: [visitor, authenticator]
+    options:
+      dispatcher: {inputClass: SecondAction, decoder: decodeSecond}
+      nestedNodes: {recurse: {grid: cells}, nodeClass: ScreenNode}
+  third:
+    options:
+      dispatcher: null
+      nestedNodes: {recurse: null}
+''', configPath: 'pg_dart_contract.yaml');
+
+    expect(first.options.strictRowChanges, isTrue);
+    expect(first.options.dispatcher?.rpc, 'submit');
+    expect(first.options.dispatcher?.inputClass, 'FirstAction');
+    expect(first.options.dispatcher?.decoder, isNull);
+    expect(first.options.nestedNodes?.recurse, {
+      'panel': ['children'],
+    });
+
+    expect(second.options.strictRowChanges, isTrue);
+    expect(second.options.dispatcher?.key, 'p_action');
+    expect(second.options.dispatcher?.inputClass, 'SecondAction');
+    expect(second.options.dispatcher?.decoder, 'decodeSecond');
+    expect(second.options.nestedNodes?.response, 'resolve_route');
+    expect(second.options.nestedNodes?.nodeClass, 'ScreenNode');
+    expect(second.options.nestedNodes?.recurse, {
+      'panel': ['children'],
+      'grid': ['cells'],
+    });
+    expect(second.options.roles, ['visitor', 'authenticator']);
+    expect(first.options.roles, ['visitor']);
+
+    expect(third.options.dispatcher, isNull);
+    expect(third.options.nestedNodes?.list, 'body');
+    expect(third.options.nestedNodes?.recurse, isEmpty);
+  });
 
   test(
     'offline compilation detects drift and checks make no file changes',

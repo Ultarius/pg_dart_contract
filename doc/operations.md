@@ -161,7 +161,6 @@ Plantera in `flutter_tree_nursery` is the first reference consumer. TradeProof f
 
 ```yaml
 coverage_file: coverage.json
-require_waiver_review: true
 accepted_breaks: accepted_breaks.json
 unknown_response_enums: true
 options:

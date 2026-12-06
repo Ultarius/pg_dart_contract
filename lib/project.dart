@@ -17,17 +17,16 @@ import 'src/waivers.dart';
 typedef _Json = Map<String, dynamic>;
 
 /// A checked-in generation configuration. Connection credentials are supplied
-/// separately, normally by DATABASE_URL.
+/// separately, by DATABASE_URL or, for each of several targets, by
+/// `<TARGET>_DATABASE_URL`.
 final class ContractProject {
   ContractProject._(this.name, File configFile, this._config)
     : configPath = configFile.path,
       directory = configFile.parent.path,
       snapshot = _config['snapshot'] as String? ?? 'db/contract.snapshot.json',
       outputDirectory = _outputDirectory(_config),
-      outputPrefix =
-          _config['output_prefix'] as String? ??
-          _config['name'] as String? ??
-          name,
+      outputPrefix = _outputPrefix(_config, name),
+      classPrefix = _classPrefix(_config, name),
       options = _options(_config, name);
 
   /// Reads one project, or all entries in `targets`, in file order. Root fields
@@ -65,8 +64,10 @@ final class ContractProject {
     return [
       for (final entry in entries.entries)
         _target(entry.key, file, {
-          ...config,
-          ..._object(entry.value, entry.key),
+          // Each target reads its own database unless the file says otherwise,
+          // so a missing variable fails rather than reaching another target's.
+          'database_url_env': '${_environmentName(entry.key)}_DATABASE_URL',
+          ..._withDefaults(config, _object(entry.value, entry.key)),
         }),
     ];
   }
@@ -129,6 +130,10 @@ final class ContractProject {
   final String snapshot;
   final String outputDirectory;
   final String outputPrefix;
+
+  /// Begins the generated Dart names, such as `BoxOfficeRpc`. It follows
+  /// [outputPrefix] unless `class_prefix` sets it apart from the file names.
+  final String classPrefix;
   String get rpcArtifact =>
       path.join(outputDirectory, '${outputPrefix}_contract.g.dart');
   String get tablesArtifact =>
@@ -229,7 +234,7 @@ final class ContractProject {
     final compiled = compileDartArtifacts(
       canonical,
       options,
-      prefix: dartName(outputPrefix, upper: true),
+      prefix: classPrefix,
       allowEmptyActors: true,
       includeRpcArgument: _config['table_writes'] == true,
     );
@@ -305,7 +310,7 @@ final class ContractProject {
       contractGaps(contract, optionsFor(contract)),
       update: update,
       reviewedOnly: true,
-      requireReviewMetadata: _config['require_waiver_review'] == true,
+      requireReviewMetadata: _config['require_waiver_review'] != false,
       aspects: const {'input', 'output', 'errors', 'traits', 'scenarios'},
     );
   }
@@ -405,6 +410,30 @@ Future<_Json> _readObject(File file) async =>
 String _outputDirectory(_Json config) =>
     config['out_dir'] as String? ?? 'lib/generated';
 
+String _outputPrefix(_Json config, String name) =>
+    config['output_prefix'] as String? ?? config['name'] as String? ?? name;
+
+String _classPrefix(_Json config, String name) =>
+    switch (config['class_prefix']) {
+      null => dartName(_outputPrefix(config, name), upper: true),
+      final String prefix
+          when RegExp(r'^[A-Z][A-Za-z0-9]*$').hasMatch(prefix) =>
+        prefix,
+      _ => throw const FormatException(
+        'Expected an UpperCamelCase Dart name in class_prefix',
+      ),
+    };
+
+/// `plantera` becomes `PLANTERA` and `boxOffice` or `box-office` `BOX_OFFICE`.
+String _environmentName(String target) => target
+    .replaceAllMapped(
+      RegExp(r'([a-z0-9])([A-Z])'),
+      (match) => '${match[1]}_${match[2]}',
+    )
+    .replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_')
+    .replaceAll(RegExp(r'^_+|_+$'), '')
+    .toUpperCase();
+
 String _defaultName(
   File configFile,
   _Json config,
@@ -472,6 +501,24 @@ _Json _object(Object? value, String context) {
   };
 }
 
+/// Applies a target over the root defaults. Mappings merge key by key, so a
+/// target names only what differs, such as one field of a shared dispatcher.
+/// Lists and other values replace the default, and `null` removes it.
+_Json _withDefaults(_Json defaults, _Json target) {
+  final merged = {...defaults};
+  for (final MapEntry(:key, :value) in target.entries) {
+    switch ((defaults[key], value)) {
+      case (_, null):
+        merged.remove(key);
+      case (final _Json shared, final _Json own):
+        merged[key] = _withDefaults(shared, own);
+      default:
+        merged[key] = value;
+    }
+  }
+  return merged;
+}
+
 Object? _plain(Object? value, String context) => switch (value) {
   Map() => _object(value, context),
   List() => [for (final item in value) _plain(item, context)],
@@ -490,10 +537,7 @@ ContractOptions _options(
 }) {
   final explicit = (config['options'] as _Json?) ?? const {};
   final errors = explicit['errors'] as _Json?;
-  final prefix = dartName(
-    config['output_prefix'] as String? ?? config['name'] as String? ?? name,
-    upper: true,
-  );
+  final prefix = _classPrefix(config, name);
   final requireErrors =
       config['require_declared_errors'] as bool? ??
       errors?['requireDeclared'] as bool? ??
@@ -503,6 +547,8 @@ ContractOptions _options(
     'tablesClass': '${prefix}Tables',
     'actorEnum': '${prefix}Actor',
     ...explicit,
+    if (explicit['dispatcher'] case final _Json dispatcher)
+      'dispatcher': {'inputClass': '${prefix}Action', ...dispatcher},
     'schema': _required(config, 'api_schema'),
     'callerRole': _required(config, 'caller_role'),
     'typedCalls': true,
