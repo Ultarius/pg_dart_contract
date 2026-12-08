@@ -13,7 +13,9 @@ export 'src/generator.dart' hide DartContractArtifacts, compileDartArtifacts;
 export 'src/adapters.dart' hide listedValues, sqlLiteral;
 export 'src/behaviour.dart';
 export 'src/compatibility.dart';
-export 'src/compatibility_mocks.dart';
+// generateDartCompatibilityMocks formats with dart_style, which brings in the
+// analyzer. It is exported from project.dart so that code importing this
+// library, such as generated mocks and tests, compiles without it.
 export 'src/coverage.dart' show contractGaps, syncCoverageFile;
 export 'src/operations.dart' show Operation, readOperations;
 export 'src/traits.dart' show Confirms, Repeat, Traits, readActors, readTraits;

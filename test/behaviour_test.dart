@@ -127,6 +127,9 @@ class _Shop implements BehaviourDriver<_Actor> {
         }
         if (fault == 'a repeat pays again') payments['$key again'] = amount;
         if (fault == 'a repeat is refused') return _refuse(409, 'used_key');
+        if (fault == 'a repeat answers differently' && known == amount) {
+          return (status: 200, body: {'replayed': true});
+        }
         if (known != amount) payments[key!] = amount;
         return ok;
       }
@@ -252,6 +255,69 @@ void main() {
       expect(await _failures(shop), isEmpty);
     },
   );
+
+  test('an identical replay also answers the same', () async {
+    Map<String, dynamic> identical() => _contract(
+      (c) => c['traits']['pay']['idempotent']['replay'] = 'identical',
+    );
+    expect(await _failures(_Shop(), contract: identical()), isEmpty);
+    // An accepted replay may answer differently.
+    expect(await _failures(_Shop('a repeat answers differently')), isEmpty);
+    expect(
+      await _failures(
+        _Shop('a repeat answers differently'),
+        contract: identical(),
+      ),
+      {
+        'pay: repeating it changes nothing':
+            'pay answered 200 {"replayed":true} when it was repeated, after '
+            '200 {}.',
+      },
+    );
+  });
+
+  test('afterCheck runs after each check that passes', () async {
+    final after = <String>[];
+    List<BehaviourCheck> checks(_Shop shop) => behaviourChecks(
+      _contract(),
+      _options,
+      actors: _Actor.values,
+      named: (actor) => actor.name,
+      driver: shop,
+      fixtures: shop.fixtures,
+      afterCheck: (check) async {
+        after.add(check.name);
+        if (check.name == 'read: clerk may call it') {
+          throw StateError('the ledger does not balance');
+        }
+      },
+    );
+    final passing = checks(_Shop());
+    final failures = <String, String>{};
+    for (final check in passing) {
+      try {
+        await check.run();
+      } on StateError catch (error) {
+        failures[check.name] = error.message;
+      }
+    }
+    expect(after, passing.map((check) => check.name));
+    expect(failures, {
+      'read: clerk may call it': 'the ledger does not balance',
+    });
+
+    after.clear();
+    final failing = checks(_Shop('a repeat pays again'));
+    for (final check in failing) {
+      try {
+        await check.run();
+      } on StateError {
+        // Reported by the check itself.
+      }
+    }
+    expect(after, isNot(contains('pay: repeating it changes nothing')));
+    expect(after, hasLength(failing.length - 1));
+  });
 
   test('prepared variations close over the input of their own check', () async {
     final shop = _Shop();

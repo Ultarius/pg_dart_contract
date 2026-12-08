@@ -34,11 +34,43 @@ dart run pg_dart_contract compat --base origin/main
 
 `generate` discovers and validates the contract in a read-only database transaction, then writes the snapshot and Dart files. `check` performs the same compilation and exits nonzero on drift. `check --offline` recompiles from the saved snapshot and needs no database URL. `compat --base` accepts a saved JSON snapshot or a Git revision and compares it with the current saved snapshot. With no flag, `compat` uses each target's `compatibility_baseline` Git ref.
 
+`check` and `compat` take `--report FILE` to write a JSON record of the run for CI to keep with the change. For each target it lists the SHA-256 of the snapshot and of each generated file it compared, the waivers in force, each problem found and whether the target passed. It also names the command, its arguments, the Dart and pg_dart_contract versions and the UTC start and end times. Its `format` is 1, and changes only when a reader of the old format would misread the new one.
+
+The same catalog gives the same snapshot on any machine and for any role. Capture sets `search_path` to `pg_catalog, public`, the time zone to UTC and the date, interval and float formats to PostgreSQL's defaults for its own transaction, and it orders text by byte value. Write schema objects in the configuration with their schema, such as `app.fail`.
+
+Capture needs no superuser. [doc/capture_role.sql](doc/capture_role.sql) creates a login role with the least it needs: USAGE on the schemas whose objects the configuration names, and read access to `meta_schema`. The API schema needs no grant, because capture reads it from the system catalogs. The live suite runs that file and checks that the role captures the same snapshot as a superuser, and gets the same results from the opt-in audits.
+
+The snapshot's `version` is 1. It changes only when a reader of the old format would misread the new one. Every reader refuses a snapshot of another version, `generate` writes the new one, and the [changelog](CHANGELOG.md) says what to do. New sections don't change the version: an older snapshot reads as if the section were empty, and the next live `check` reports the difference until `generate` writes it.
+
 Paths are relative to the YAML file. The snapshot defaults to `db/contract.snapshot.json`, and RPC bindings go to `lib/generated`. `output_prefix` or `name` supplies the filename prefix and derived Dart class names such as `BoxOfficeRpc`, `BoxOfficeTables`, `BoxOfficeActor`, `BoxOfficeError`, `BoxOfficeOperation`, and the dispatcher's `BoxOfficeAction`. Set `class_prefix`, such as `TradeProof`, to name the Dart types apart from the files; it is used as written. By default, a single target takes its name from the owning pubspec and multi-target projects use the target keys. Supply `name` for a standalone config without a pubspec. `strict_numbers` and `require_declared_errors` default to true. Projects can opt into tolerant response enum decoding with `unknown_response_enums: true`.
 
 To opt a single named-composite lookup into an empty result, list the RPC in `nullable_rows: [find_item]`. PostgREST's complete all-null object decodes to Dart `null`. A populated row still has to satisfy the inferred schema. Leave ordinary composite returns unlisted to keep strict decoding, or use `SETOF` for a lookup that returns an empty list.
 
 Live capture discovers direct API schema USAGE and routine EXECUTE grantees. Use `audit_roles` for identities whose access must be captured even when they have no grants, such as `web_anon`.
+
+PostgREST serves tables and views in the API schema next to its functions, so a role that can reach one bypasses the contract. Live capture records each relation there under `apiRelations`, with the SELECT, INSERT, UPDATE and DELETE privileges that the caller, the audit roles, the grantees and `PUBLIC` hold through any grant or membership. It also records whether a view runs as its caller (`security_invoker`) and whether a table has row-level security. Generation stops while any API role can reach a relation that `exposed_relations` doesn't list, and also when a listed relation no longer exists or no API role can reach it. For a relation that is meant to be served, list it as `exposed_relations: [api.prices]`.
+
+`generate` and `check` also refuse anything that gives an API role more rights than it holds. Capture records, under `security`, each SECURITY DEFINER routine that an API role may run, in any schema, with its owner and `search_path`. It also records the schemas where an API role may create objects, and the API roles that are superusers or bypass row-level security, themselves or through a role they belong to. Each finding has a key:
+
+| Key | Refused when |
+| --- | --- |
+| `definer_view:api.prices` | A listed view runs with its owner's rights, or a listed relation is a materialized view. A listed view also fails for each view it reads, through any depth of views in any schema, that runs with its owner's rights; the key names that inner view. |
+| `search_path:app.transfer(integer)` | A SECURITY DEFINER routine has no `search_path`, its path includes `public` or a schema where an API role may create objects, or the path doesn't end with `pg_temp`. |
+| `superuser_definer:app.transfer(integer)` | A superuser owns a SECURITY DEFINER routine. |
+| `public_definer:app.transfer(integer)` | PUBLIC may run a SECURITY DEFINER routine. |
+| `privileged_role:authenticated` | An API role is a superuser or has BYPASSRLS, itself or through membership. |
+
+Fix them in SQL: `security_invoker = on` for views, `SET search_path = pg_catalog, pg_temp` or the routine's own schemas followed by `pg_temp`, an owner without superuser rights, and `REVOKE EXECUTE ... FROM PUBLIC`. An empty `search_path` also passes, but PostgreSQL still searches `pg_temp` first for tables and types, so such a routine must qualify every name, catalog tables included. The owners of the API schema and its routines are not API roles. To keep a finding on purpose, waive it by its key:
+
+```yaml
+security_waivers:
+  definer_view:api.leaderboard:
+    reason: Lists public scores only. Reviewed with the data team.
+    owner: platform
+    expires: 2027-03-31
+```
+
+A security waiver needs a `reason`, and an `owner`, `review` tag or `expires` date, whatever `require_waiver_review` says. A waiver that no finding needs any more fails the check.
 
 The optional metadata schema defaults to `meta`. The runner reads `errors(code, http_status)`, `actors(name)`, `traits(operation, traits)`, `actions(action, schema)` with optional `errors` and `traits`, and `nodes(type, name, schema)` when those relations exist. Use `errors`, `error_code_column`, and `error_status_column` for a legacy error catalog. The `options` map supports legacy class names and advanced `ContractOptions.fromJson` settings such as dispatcher configuration, nested node settings, and infrastructure errors.
 
@@ -60,7 +92,7 @@ Dispatcher targets can pass their existing `scenarioSnapshot` overlay and supply
 
 An all-target `check` or `check --offline` reports orphaned `.g.dart` files that carry the package's generated header. Remove old files when moving or removing an output. A `--target` check handles only the selected artifacts.
 
-Set `coverage_file` to check a reviewed waiver file on live and offline runs. Generation removes resolved waivers and requires an explicit reason for every remaining gap. Each waiver also needs an owner, issue/review tag, or expiry unless the project sets `require_waiver_review: false`. Set `accepted_breaks` to a separate file for waivers keyed by the compatibility fingerprints printed by `compat` against the selected baseline. See the [release gates](doc/operations.md#consumer-release-gates).
+Set `coverage_file` to check a reviewed waiver file on live and offline runs. Generation removes resolved waivers and requires an explicit reason for every remaining gap. Each waiver also needs an owner, issue/review tag, or expiry unless the project sets `require_waiver_review: false`. An `expires` date ends a waiver either way: from the next UTC day the check fails until someone renews or removes it. Set `require_all_waiver_fields: true` to require an `owner`, a `review` tag and an `expires` date on every coverage, compatibility and security waiver. Set `accepted_breaks` to a separate file for waivers keyed by the compatibility fingerprints printed by `compat` against the selected baseline. See the [release gates](doc/operations.md#consumer-release-gates).
 
 `generateDartCompatibilityMocks` turns concrete response enum additions into a test-only Dart class with one required response stub per issue. Pass the current issues to the generated `verify` method. It rejects missing and obsolete fingerprints before it validates each stub against the candidate contract and checks the exact new label. The consumer exercises the mock with the old client and asserts its behavior.
 
@@ -88,7 +120,7 @@ To configure several products, put each one under `targets` with its own API sch
 
 Use `package:pg_dart_contract/postgrest_testing.dart` to open a `PostgrestTestHarness` with a base URL, a `PostgrestJwt.hs256` signer, and a callback supplying each actor's claims. The harness reads the project and snapshot, uses `DATABASE_URL` for the disposable database, and shares `ContractCoverage` across calls. Provide `null` claims for an anonymous actor. Register `harness.close` in suite teardown to verify the transport and release HTTP and PostgreSQL resources.
 
-Set the exact database comment `pg_dart_contract:disposable` in your disposable stack's provisioning script. The harness checks the comment before opening the HTTP driver. PostgreSQL mutation helpers check it on the session they use. For suites that reset data or patch functions, supply `targetHandshake` so startup also verifies that a fresh value seeded through `DATABASE_URL` can be read through the configured PostgREST URL. See the [database setup and handshake](doc/operations.md#disposable-database-and-http-target).
+Set the exact database comment `pg_dart_contract:disposable` in your disposable stack's provisioning script. The harness checks the comment before opening the HTTP driver. PostgreSQL mutation helpers check it on the session they use. Startup also requires `targetHandshake`, which verifies that a fresh value seeded through `DATABASE_URL` can be read through the configured PostgREST URL, so a suite cannot reset one database while it calls another. Pass `allowUnverifiedTarget: true` only for a target that cannot answer, such as a stub server. See the [database setup and handshake](doc/operations.md#disposable-database-and-http-target).
 
 `harness.checks` runs the declared behavior checks with a `PostgrestBehaviourDriver`. Missing required arguments in generated omission probes are sent directly to PostgREST and excluded from live coverage. Use `harness.rawCall` for explicit negative HTTP cases and assert `harness.unexercised` after the live suite.
 
@@ -140,6 +172,8 @@ Use `ContractTransport` on a dedicated RPC client, and pass the path it is mount
 - **`VARIADIC`** arguments are refused, because named calls cannot pass them reliably.
 
 Set `strictNumbers: true` to reject raw SQL `bigint` and decimal or floating-point RPC types at the contract boundary, also as the columns of `RETURNS TABLE` and as `OUT` arguments. Declared JSON decimal fields must use strings. JSON integer fields need explicit bounds within JavaScript's safe integer range, or safe integer `const` or `enum` values. Declare exact money and large IDs as strings in both the SQL-facing API and JSON schema. Every declared field needs a type, and a result that is a domain or a row needs a declared response. Fields that an open object does not declare are not checked.
+
+With `strictNumbers`, generated code also refuses any integer outside ±9,007,199,254,740,991 when it reads a response, on every platform. A web build would otherwise round 9,007,199,254,740,993 to 9,007,199,254,740,992 and accept `1e300` as a whole number.
 
 ## Responses
 
@@ -204,4 +238,12 @@ With Docker, Kiri or Podman, check the fixtures against real PostgreSQL 19 and P
 dart run tool/check_live.dart
 ```
 
-The live command also runs [a booking suite with `dart test`](tool/live_booking_test.dart). It checks real JWT roles, retries, stale previews, row-level tenant isolation, concurrent booking, exact totals and outbox writes, a database constraint, and a time-driven worker. See [the live testing workflow](doc/operations.md#live-database-tests-in-dart).
+The live command also runs [a booking suite with `dart test`](tool/live_booking_test.dart), and [six faults](tool/live_faults_test.dart) that each once got through one of this package's gates. Each must fail by default. The live suites live in `tool/`, because `dart test` runs `test/` without a database. It checks real JWT roles, retries, stale previews, row-level tenant isolation, concurrent booking, exact totals and outbox writes, a database constraint, and a time-driven worker. See [the live testing workflow](doc/operations.md#live-database-tests-in-dart).
+
+Generated client code must compile in a package with no dependencies, and read numbers and write times the same on the web as on the Dart VM. With Node.js installed, this generates a contract into an empty package, analyzes it, and runs one probe on the VM and compiled to JavaScript:
+
+```powershell
+dart run tool/check_web.dart
+```
+
+CI runs the analysis and tests, the live suites and the web check as separate jobs, so a failure in one never hides the others.

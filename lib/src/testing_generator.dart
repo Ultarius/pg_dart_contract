@@ -46,7 +46,6 @@ String generateDartTesting(
 import 'package:pg_dart_contract/pg_dart_contract.dart' as pg_contract;
 import 'package:pg_dart_contract/postgres.dart' as pg_fixtures;
 import 'package:pg_dart_contract/postgrest_testing.dart' as pg_harness;
-import 'package:pg_dart_contract/project.dart' as pg_project;
 
 import ${dartLiteral(rpcImport)};
 ${tables == null ? '' : 'import ${dartLiteral(tablesImport)} as pg_tables;\n'}
@@ -104,12 +103,13 @@ ${tables == null ? '' : '  late final $tableClass tables = $tableClass(raw.$tabl
     required Map<String, Object?>? Function($actor) claims,
     $actor? defaultActor,
     String? databaseUrl,
-    pg_project.ContractProject? project,
+    pg_harness.ContractProject? project,
     List<$schema>? stateSchemas,
     pg_contract.ContractCoverage? coverage,
     $handshakeType? targetHandshake,
+    bool allowUnverifiedTarget = false,
   }) async {
-    final configured = project ?? (await pg_project.ContractProject.load()).singleWhere(
+    final configured = project ?? (await pg_harness.ContractProject.load()).singleWhere(
       (project) => project.name == ${dartLiteral(target)},
     );
     final raw = await pg_harness.PostgrestTestHarness.open<$actor>(
@@ -117,6 +117,7 @@ ${tables == null ? '' : '  late final $tableClass tables = $tableClass(raw.$tabl
       project: configured, coverage: coverage,
       stateSchemas: stateSchemas?.map((schema) => schema.wireValue).toList(),
       targetHandshake: ${tables == null ? 'targetHandshake' : 'targetHandshake == null ? null : (session, driver, challenge) => targetHandshake($tableClass($tableArg), $handshake._(driver), challenge)'},
+      allowUnverifiedTarget: allowUnverifiedTarget,
     );
     return $harness._(raw, defaultActor ?? $actor.values.first);
   }
@@ -259,6 +260,7 @@ void _writeChecks(
     'Map<String, dynamic> scenarios = const {},',
     'Map<String, pg_contract.FixtureOutput> resolvers = const {},',
     'Future<Object> Function($actor)? callerId,',
+    'Future<void> Function(pg_contract.BehaviourCheck check)? afterCheck,',
     for (final plan in fixtures)
       '${requiredFixtures ? 'required ' : ''}Future<${plan.fixture ?? plan.callType}> Function()${requiredFixtures ? '' : '?'} ${plan.argument},',
   ].join('\n    ');
@@ -267,6 +269,7 @@ void _writeChecks(
     'scenarios: scenarios,',
     'resolvers: resolvers,',
     'callerId: callerId,',
+    'afterCheck: afterCheck,',
     for (final plan in fixtures) '${plan.argument}: ${plan.argument},',
   ].join('\n      ');
   out.writeln('''
@@ -277,15 +280,18 @@ void _writeChecks(
     options: raw.contract.options,
     driver: raw.driver,
     database: () => raw.session,
+    race: (tables, calls) => raw.raceOnTables(tables, calls: calls),
     $args
   );
 
-  /// Uses project-owned authentication, state, and observation hooks.
+  /// Uses project-owned authentication, state, and observation hooks. With [race],
+  /// idempotent operations also send their stored fixtures twice at once.
   static List<pg_contract.BehaviourCheck> checksFor({
     required Map<String, dynamic> snapshot,
     required pg_contract.ContractOptions options,
     required pg_contract.BehaviourDriver<$actor> driver,
     pg_fixtures.PostgresTestSession Function()? database,
+    pg_contract.RaceCalls? race,
     $params
   }) => pg_contract.behaviourChecks(
     pg_contract.mergeScenarioLayers(snapshot, scenarios${hasFailures ? ', failures: failures._specs()' : ''}),
@@ -294,6 +300,8 @@ void _writeChecks(
     named: (actor) => actor.wireValue,
     driver: driver,
     query: database == null ? null : (sql) => database().queryValue(sql),
+    race: race,
+    afterCheck: afterCheck,
     resolvers: resolvers,
     callerId: callerId,
     fixtures: {

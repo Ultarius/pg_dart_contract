@@ -133,6 +133,9 @@ String? _argumentGap(Json rpc) {
 /// Compares [gaps] with the gaps [file] allows. A new operation needs a declaration, or a
 /// line with a reason that somebody adds by hand. Waivers pin the exact gap as well as a human reason. [update] only removes lines that are no
 /// longer needed. It records the gaps of an aspect once, when the project starts with it.
+///
+/// [requireReviewMetadata] and [requireAllFields] choose what a waiver must say, as in
+/// `waiverProblem`. An `expires` date that a waiver gives is enforced either way.
 Future<bool> syncCoverageFile(
   File file,
   Map<String, Map<String, String>> gaps, {
@@ -140,6 +143,7 @@ Future<bool> syncCoverageFile(
   Set<String> aspects = const {'input', 'output'},
   bool reviewedOnly = false,
   bool requireReviewMetadata = false,
+  bool requireAllFields = false,
 }) async {
   final saved = await file.exists()
       ? jsonDecode(await file.readAsString()) as Json
@@ -187,9 +191,9 @@ Future<bool> syncCoverageFile(
         );
       }
       if (reason.trim().isEmpty) unexplained.add('${entry.key} ${aspect.key}');
-      final problem = requireReviewMetadata
-          ? waiverReviewProblem(waived, now)
-          : null;
+      final problem = requireReviewMetadata || requireAllFields
+          ? waiverProblem(waived, now, complete: requireAllFields)
+          : waiverExpiryProblem(waived, now);
       if (problem != null) {
         reviewProblems.add('${entry.key} ${aspect.key} $problem');
       }

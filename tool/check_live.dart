@@ -489,6 +489,7 @@ final class _Stack {
         '--concurrency=1',
         'tool/live_booking_test.dart',
         'tool/live_dispatcher_test.dart',
+        'tool/live_faults_test.dart',
         'tool/live_postgres_test.dart',
       ],
       workingDirectory: _root.path,

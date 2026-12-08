@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:path/path.dart' as path;
 import 'package:yaml/yaml.dart';
 
-import '../project.dart';
+import 'contract_project.dart';
 
 /// Resolves historical contract paths and package names against one commit.
 final class CompatibilityGitTree {

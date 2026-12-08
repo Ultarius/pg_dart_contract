@@ -22,6 +22,17 @@ Future<Json> readProjectSnapshot(
   Future<Json> query(String sql) async =>
       _decode(await db.queryValue(sql)) as Json;
 
+  // The same catalog gives the same snapshot whoever reads it. Type and routine
+  // names follow search_path, and deparsed constants follow the date, time
+  // zone and float settings. Each setting lasts until the transaction ends.
+  await session.execute('''
+    select pg_catalog.set_config('search_path', 'pg_catalog, public', true),
+      pg_catalog.set_config('TimeZone', 'UTC', true),
+      pg_catalog.set_config('DateStyle', 'ISO, MDY', true),
+      pg_catalog.set_config('IntervalStyle', 'postgres', true),
+      pg_catalog.set_config('extra_float_digits', '1', true)
+  ''');
+
   final tableSchemas = (config['table_schemas'] as List?)?.cast<String>() ?? [];
   final excluded = (config['exclude_tables'] as List?)?.cast<String>() ?? [];
   final meta = config['meta_schema'] as String? ?? 'meta';
@@ -40,13 +51,11 @@ Future<Json> readProjectSnapshot(
   final errors =
       explicitErrors ??
       (metadata.containsKey('errors') ? '$meta.errors' : null);
+  final grantees = await _apiGrantees(session, options.schema);
   final sections = [
-    await query(
-      catalogSnapshotSql(
-        options,
-        auditRoles: await _apiGrantees(session, options.schema),
-      ),
-    ),
+    await query(catalogSnapshotSql(options, auditRoles: grantees)),
+    await query(apiRelationsSnapshotSql(options, auditRoles: grantees)),
+    await query(securitySnapshotSql(options, auditRoles: grantees)),
     if (tables.isNotEmpty)
       await query(tableSnapshotSql(tables, includeEnumTypes: true)),
     if (errors != null)
@@ -135,7 +144,7 @@ Future<List<String>> _apiGrantees(pg.Session db, String schema) async {
       select acl.grantee
       from api n join pg_catalog.pg_proc p on p.pronamespace = n.oid
       cross join lateral pg_catalog.aclexplode(p.proacl) acl
-      where acl.privilege_type = 'EXECUTE'
+      where acl.privilege_type = 'EXECUTE' and acl.grantee <> p.proowner
         and not exists (select from pg_catalog.pg_depend d
           where d.classid = 'pg_catalog.pg_proc'::regclass
             and d.objid = p.oid and d.deptype = 'e')
@@ -143,7 +152,7 @@ Future<List<String>> _apiGrantees(pg.Session db, String schema) async {
     select role.rolname::text
     from grantees join pg_catalog.pg_roles role on role.oid = grantees.grantee
     where not role.rolsuper and role.rolname !~ '^pg_'
-    order by 1
+    order by role.rolname::text collate "C"
   ''',
     parameters: [schema],
   );
@@ -401,7 +410,7 @@ Future<void> _addErrors(
       join pg_language l on l.oid = p.prolang
       cross join lateral (${maskedRoutineBodySql()}) source
     where l.lanname in ('sql','plpgsql') and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
-    order by 1, p.oid
+    order by (n.nspname || '.' || p.proname) collate "C", p.oid::regprocedure::text collate "C"
   ''');
   final edges = <String, Set<String>>{};
   final dynamicSql = <String>{};

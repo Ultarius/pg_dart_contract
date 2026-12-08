@@ -50,10 +50,14 @@ A constraint has to list the roles, such as `role in ('a', 'b')`, and several al
 | Trait | Example | Checks |
 |---|---|---|
 | `roles` | `["clerk"]` | Each actor may call it, or is refused with 403 and changes nothing. Without credentials it may also be 401 |
-| `idempotent` | `true`, `false`, `{"key": "payment_id", "conflict": "used_key"}`, `{"replay": "refused", "error": "gone"}` | Repeating a call changes nothing. Its key, an argument or input field, cannot be used for something else |
+| `idempotent` | `true`, `false`, `{"key": "payment_id", "conflict": "used_key"}`, `{"replay": "identical"}`, `{"replay": "refused", "error": "gone"}` | Repeating a call changes nothing. Its key, an argument or input field, cannot be used for something else |
 | `confirms` | `{"token": "review_token", "error": "stale_preview"}` | A current preview is accepted. An outdated one, no token and another token are refused |
 
-`false` records that repeating a call does its work again, and is not checked.
+`false` records that repeating a call does its work again, and is not checked. `replay` says how the repeat is answered: `accepted`, the default, with any success; `identical`, with the same status and body as the first call, compared as JSON; or `refused`, with the declared `error`.
+
+A repeat that arrives while the first call is still running is the one that slips past a check made before a write. Pass `race` to `behaviourChecks`, as `PostgrestTestHarness.checks` and the generated harness do, and each scenario fixture of an idempotent operation that says what it `stored` also gets a check that sends the call twice at once. `raceOnTables` holds both requests with SHARE locks on the tables the fixture writes, and releases them once both wait, at the lock or behind each other. The rows must change exactly as the fixture says, once. Both calls must be accepted, with the same answer for `identical`, or one must be accepted and the other refused for `refused`. Use `raceOnTables` directly for other races, such as a duplicate request that a test builds itself.
+
+`afterCheck` runs after each check that passes, for what must hold whatever was called, such as a ledger whose entries sum to zero. Throw from it to fail that check.
 
 ```dart
 for (final check in behaviourChecks(
@@ -116,6 +120,17 @@ An RPC that validates its input keeps passing when a migration drops the table c
 
 A fixed `databaseRules` list does not notice a new table created without RLS. Assert that `tablesWithoutRls(schemas)` is empty, or lists only the tables meant to go without, and pass `requireForced: true` when RLS must also bind table owners. Partitions are checked individually, because a query that names a partition uses that partition's RLS. `PostgresPrivilegeAudit.definersOwnedBySuperuser` finds SECURITY DEFINER functions left owned by a superuser, such as after a migration run as `postgres`. Check it alongside `definersWithoutSearchPath`.
 
+`generate` and `check` refuse unsafe definers, definer views and privileged roles that the API reaches (see the [README](../README.md#project-runner)). `PostgresPrivilegeAudit` has opt-in checks for the rest. None of them runs unless a suite calls it.
+
+| Method | What it returns |
+|---|---|
+| `unsafeDefinerSearchPaths(schemas, roles: [...])` | SECURITY DEFINER routines in the schemas whose `search_path` fails the default rule, with the reasons, including routines that no API role can run yet. |
+| `privilegedRoles(roles)` | Roles that are superusers or bypass row-level security, themselves or through a role they belong to. |
+| `defaultPrivileges(grantees: [...])` | What ALTER DEFAULT PRIVILEGES grants to other roles, such as `app_owner grants INSERT, SELECT on tables in app to web_anon`. A table that a later migration creates gets these grants without any GRANT in that migration. |
+| `appendOnlyProblems(table, roles: [...])` | Why a ledger is not append-only: a role or PUBLIC may UPDATE, DELETE or TRUNCATE it, no enabled trigger fires on one of those, a foreign key cascades into it, or someone can log in as its owner. A trigger counts whatever it does, so prove that it refuses with `probeAs`. |
+| `wallClockReads(schemas, allow: {...})` | Routines, column defaults, CHECK constraints, policies and views that read `now()`, `CURRENT_TIMESTAMP` and the like instead of an injectable clock. Allow the clock itself, and columns that should record real time, by the names the lines give. |
+| `plpgsqlCheck(schemas)` | Problems that the plpgsql_check extension finds in PL/pgSQL functions, with each trigger checked against its table. It throws when the database lacks the extension. Nothing installs it, and nothing requires it. |
+
 ## Coverage
 
 `contractGaps` lists what is not declared, and `syncCoverageFile` compares it with a committed file. A new operation needs its declarations, or a line with a reason that somebody adds by hand. Updating only removes lines. The gaps of an aspect are recorded once, when a project starts with it.
@@ -146,7 +161,7 @@ COMMENT ON DATABASE booking_test IS 'pg_dart_contract:disposable';
 
 The harness requires this exact database comment at startup. Typed fixture mutations, arbitrary function calls, lock acquisition, privilege probes, failure tracing, clock overrides, and response wrappers require it before writes or DDL. It is checked once per supplied PostgreSQL session. A separately opened lock connection runs its own check. The generated failure-tracing SQL also checks the comment when run directly. Live catalog capture runs in a read-only transaction and works on an unmarked database. `queryValue` uses a read-only transaction on a standalone connection. Use the guarded mutation helpers or an explicitly guarded fixture connection for setup SQL.
 
-Supply `targetHandshake` before using a harness for destructive suites. The callback receives a fresh UUID after the SQL marker check. Insert it through the supplied session, then read it back through a read-only RPC using `driver.rawCall`. Return the value from HTTP and remove the temporary row in `finally`. Startup fails if the returned value differs. This works when the database and HTTP URLs have unrelated hosts and when two databases share a host. The bootstrap call stays out of coverage when sent through `rawCall`. The [booking suite](../tool/live_booking_test.dart) checks both a matching target and a second marked database on the same PostgreSQL server.
+`PostgrestTestHarness.open` and the generated harness require `targetHandshake`. A suite that has no way to read a value back, such as one against a stub server, passes `allowUnverifiedTarget: true` instead, and says so where a reviewer sees it. The callback receives a fresh UUID after the SQL marker check. Insert it through the supplied session, then read it back through a read-only RPC using `driver.rawCall`. Return the value from HTTP and remove the temporary row in `finally`. Startup fails if the returned value differs. This works when the database and HTTP URLs have unrelated hosts and when two databases share a host. The bootstrap call stays out of coverage when sent through `rawCall`. The [booking suite](../tool/live_booking_test.dart) checks both a matching target and a second marked database on the same PostgreSQL server.
 
 ### Consumer release gates
 
@@ -157,7 +172,9 @@ Plantera in `flutter_tree_nursery` is the first reference consumer. TradeProof f
 | Schema and artifact drift | Run `dart run pg_dart_contract check` against migrated PostgreSQL and `dart run pg_dart_contract check --offline` against checked-in artifacts. Both must pass, with no drift or unwaived gaps. Live discovery must also resolve every detected orphan failure site. |
 | Wire compatibility | Run `dart run pg_dart_contract compat --base RELEASE_TAG` against the oldest client release the API still accepts. Every reported change needs a matching current waiver. Run consumer `dart analyze` and `flutter test` separately to catch Dart source changes. |
 | Live database authority | Run `dart test` against an isolated, marked PostgreSQL database and real PostgREST through the deployment proxy. Require a successful target handshake before destructive tests and an empty `unexercised` set built from live calls. Use `options: {strictRowChanges: true}` for write fixtures, send invalid input directly to PostgREST, and use `raceOnRow` on contended writes. Assert the real proxy's expected error behavior explicitly. |
-| Waiver hygiene | Commit `coverage_file` and `accepted_breaks.json`. Every waiver needs the exact reported gap or compatibility fingerprint, a human reason, and an `owner`, `review` tag, or `expires` date. CI rejects expired or obsolete waivers. |
+| Waiver hygiene | Commit `coverage_file`, `accepted_breaks.json` and the `security_waivers` in the project file. Every waiver needs the exact reported gap, compatibility fingerprint or security key, a human reason, and an `owner`, `review` tag, or `expires` date. Set `require_all_waiver_fields: true` to require all three. CI rejects expired or obsolete waivers, and an `expires` date holds even where `require_waiver_review: false` relaxes coverage waivers. |
+| Sign-off record | Run `check --report FILE` and `compat --report FILE`, and keep both JSON files with the build. Each names the snapshot and the generated files it compared by SHA-256, and lists the waivers in force, each problem, and whether each target passed. |
+| Least-privilege capture | Capture with a role made by [capture_role.sql](capture_role.sql), so the database secret in CI can only read. Add a USAGE grant for each schema that the configuration names objects in. |
 
 ```yaml
 coverage_file: coverage.json
@@ -195,4 +212,4 @@ For Dart response proofs, set `compatibility_baseline` to the oldest supported G
 - **Fixture scale.** Use whole-schema hashes for small, isolated databases. As fixture data grows, keep strict row-change checks and use scoped SQL state projections keyed by fresh test IDs. Parallel mutable suites each need their own disposable database.
 - **Platform and release policy.** The package's live stack pins PostgreSQL 19.0 and PostgREST 16.6. Treat those versions as the tested package baseline and record each consumer's deployed stack in its gate. PostgREST 16 adopted RFC 9535 JSONPath for `jwt-role-claim-key`, with paths such as `$.roles.read`. Version 16.2 restored the old syntax as deprecated compatibility. Version 16.5 added `PGRST129` for overlong `Prefer: timezone` values on specified unpatched PostgreSQL releases. [PostgREST changelog](https://github.com/PostgREST/postgrest/blob/main/CHANGELOG.md#165---2026-10-18) and [authentication configuration](https://docs.postgrest.org/en/v16/references/auth.html#jwt-role-extraction).
 
-Keep the package on pinned Git commits in the 0.1.x series with `publish_to: none` until both consumers pass these gates and complete their migrations. Freeze the YAML keys, `meta.*` conventions, and snapshot format at 1.0.
+Pin the package to a release tag, or to a commit whose CI passed, with `publish_to: none`, until both consumers pass these gates and complete their migrations. Before 1.0 each minor version may break, and the [changelog](../CHANGELOG.md) says what changed and what to do. Freeze the YAML keys, `meta.*` conventions, and snapshot format at 1.0.

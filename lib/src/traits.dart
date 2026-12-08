@@ -20,6 +20,7 @@ final class Repeat {
   const Repeat({
     required this.safe,
     this.refused = false,
+    this.identical = false,
     this.error,
     this.key,
     this.conflict,
@@ -30,6 +31,9 @@ final class Repeat {
 
   /// Whether the second call is refused, rather than answered without doing anything.
   final bool refused;
+
+  /// Whether the second call gets the same answer as the first, status and body.
+  final bool identical;
 
   /// The declared error of the second call.
   final String? error;
@@ -196,12 +200,13 @@ Repeat? _repeat(Object? declared, Operation operation, Json contract) {
     case final Json config:
       _known(config, const {'replay', 'error', 'key', 'conflict'}, operation);
       final replay = config['replay'] ?? 'accepted';
-      if (!const {'accepted', 'refused'}.contains(replay)) {
+      if (!const {'accepted', 'identical', 'refused'}.contains(replay)) {
         throw FormatException('Unknown replay $replay of ${operation.id}');
       }
       return Repeat(
         safe: true,
         refused: replay == 'refused',
+        identical: replay == 'identical',
         error: _error(config['error'], operation, contract),
         key: _field(config['key'], operation),
         conflict: _error(config['conflict'], operation, contract),

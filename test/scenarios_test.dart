@@ -178,6 +178,23 @@ class _Shelf implements BehaviourDriver<_Actor> {
   final items = <String, String>{};
   final log = <String>[];
   final notes = <String>[];
+  final raced = <Set<String>>[];
+  var _racing = false;
+
+  /// Sends the calls together. Each sees the database as the other left it, as
+  /// two requests do once a lock releases them.
+  Future<List<CallResult>> race(
+    Set<String> tables,
+    List<Future<CallResult> Function()> calls,
+  ) async {
+    raced.add(tables);
+    _racing = true;
+    try {
+      return await Future.wait([for (final call in calls) call()]);
+    } finally {
+      _racing = false;
+    }
+  }
 
   @override
   Future<String?> credentials(_Actor actor) async => switch (actor) {
@@ -268,6 +285,11 @@ class _Shelf implements BehaviourDriver<_Actor> {
     final box = input['box_id'] as String;
     final item = input['item_id'] as String;
     if (items[item] case final known?) {
+      // A check that read before the other call wrote, with no unique index.
+      if (fault == 'a duplicate at once is stored twice' && _racing) {
+        items['$item again'] = known;
+        return (status: 200, body: <String, dynamic>{});
+      }
       return known == '$box ${input['other_id']}'
           ? (status: 200, body: <String, dynamic>{})
           : _refuse(409, 'used_code');
@@ -294,7 +316,11 @@ class _Shelf implements BehaviourDriver<_Actor> {
   }
 }
 
-Future<Map<String, String>> _run(_Shelf shelf, [_Json? contract]) async {
+Future<Map<String, String>> _run(
+  _Shelf shelf, [
+  _Json? contract,
+  bool race = false,
+]) async {
   final failures = <String, String>{};
   for (final check in behaviourChecks(
     contract ?? _contract(),
@@ -304,6 +330,7 @@ Future<Map<String, String>> _run(_Shelf shelf, [_Json? contract]) async {
     driver: shelf,
     query: shelf.query,
     callerId: _callerId,
+    race: race ? shelf.race : null,
   )) {
     try {
       await check.run();
@@ -596,6 +623,66 @@ void main() {
         expect(failures[check], contains(message));
       });
     }
+
+    test('a duplicate at once is stored twice', () async {
+      const once =
+          'submit.put: item changes the rows it says once, when it arrives '
+          'twice at once';
+      final shelf = _Shelf();
+      expect(await _run(shelf, null, true), isEmpty);
+      // Each race holds the tables its fixture says it changes.
+      expect(shelf.raced, [
+        {'shelf.boxes'},
+        {'shelf.items'},
+      ]);
+      // One after the other, the fault does not show.
+      expect(
+        await _run(_Shelf('a duplicate at once is stored twice')),
+        isEmpty,
+      );
+      final failures = await _run(
+        _Shelf('a duplicate at once is stored twice'),
+        null,
+        true,
+      );
+      expect(failures.keys, [once]);
+      expect(
+        failures[once],
+        contains('added 2 rows in shelf.items instead of 1'),
+      );
+    });
+
+    test('a refused replay at once needs one success and one refusal', () async {
+      const once =
+          'submit.add_box: box changes the rows it says once, when it arrives '
+          'twice at once';
+      final shelf = _Shelf();
+      final checks = behaviourChecks(
+        _contract(),
+        _options,
+        actors: _Actor.values,
+        named: (actor) => actor.name,
+        driver: shelf,
+        query: shelf.query,
+        callerId: _callerId,
+        race: (tables, calls) async => [
+          for (final _ in calls) (status: 200, body: <String, dynamic>{}),
+        ],
+      );
+      await expectLater(
+        checks.singleWhere((check) => check.name == once).run(),
+        throwsA(
+          isStateError.having(
+            (error) => error.message,
+            'message',
+            contains(
+              'answered 200 and 200 when it arrived twice at once, instead '
+              'of one success and one refusal',
+            ),
+          ),
+        ),
+      );
+    });
 
     for (final (fault, message) in [
       ('it stores another box', 'added no row in shelf.items like'),

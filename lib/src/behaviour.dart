@@ -22,6 +22,14 @@ abstract interface class BehaviourDriver<A extends Object> {
   Future<Object?> state(String operation, Json input);
 }
 
+/// Runs [calls] at the same time and returns their answers in order. The harness
+/// holds each call at its first write to one of [tables] until all of them wait,
+/// so they meet in the database rather than one after the other.
+typedef RaceCalls = Future<List<CallResult>> Function(
+  Set<String> tables,
+  List<Future<CallResult> Function()> calls,
+);
+
 /// Optional route for the generated probe that deliberately omits a confirmation
 /// argument. Ordinary behavior calls continue to use [BehaviourDriver.call].
 abstract interface class StructuralOmissionDriver {
@@ -108,6 +116,11 @@ final class BehaviourCheck {
 /// [callerId] identifies an actor the way rows do, for the authors that fixtures store.
 ///
 /// [actors] are the values of the generated enum, and [named] gives their wire values.
+///
+/// With [race], an idempotent operation also gets a check for each fixture that says
+/// what it stores: the same call, arriving twice at once, still changes those rows once,
+/// and both answers keep the trait. [afterCheck] runs after each check that passes, for
+/// what must hold whatever was called, such as a ledger that balances.
 List<BehaviourCheck> behaviourChecks<A extends Object>(
   Json contract,
   ContractOptions options, {
@@ -118,6 +131,8 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
   Map<String, FixtureOutput> resolvers = const {},
   Future<Object> Function(A actor)? callerId,
   Future<Object?> Function(String sql)? query,
+  RaceCalls? race,
+  Future<void> Function(BehaviourCheck check)? afterCheck,
 }) {
   final scenarios = readScenarios(contract, options);
   final wanted = scenarioResolvers(scenarios);
@@ -189,11 +204,21 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
             },
       ),
   };
-  return [
+  final all = [
     for (final check in checks.values) ...check.all(),
     for (final fixture in scenarios.fixtures.values)
-      if (fixture.stored != null)
+      if (fixture.stored != null) ...[
         checks[fixture.operation]!.stored(fixture, world, ask, callerId),
+        if (race != null &&
+            checks[fixture.operation]!.traits.repeat?.safe == true)
+          checks[fixture.operation]!.storedOnce(
+            fixture,
+            world,
+            ask,
+            callerId,
+            race,
+          ),
+      ],
     for (final failure in scenarios.failures)
       checks[failure.operation]!.failure(
         failure,
@@ -201,7 +226,28 @@ List<BehaviourCheck> behaviourChecks<A extends Object>(
         () => world().input(scenarios.example(failure.operation), failure),
       ),
   ];
+  if (afterCheck == null) return all;
+  return [
+    for (final check in all)
+      BehaviourCheck(check.name, () async {
+        await check.run();
+        await afterCheck(check);
+      }, fixtureName: check.fixtureName),
+  ];
 }
+
+typedef _Call = Future<CallResult> Function(Json input, {bool omittedArgument});
+
+/// JSON values that are the same, whatever the order of their keys.
+bool _sameJson(Object? a, Object? b) => switch ((a, b)) {
+  (final Map a, final Map b) =>
+    a.length == b.length &&
+        a.keys.every((key) => b.containsKey(key) && _sameJson(a[key], b[key])),
+  (final List a, final List b) =>
+    a.length == b.length &&
+        Iterable<int>.generate(a.length).every((i) => _sameJson(a[i], b[i])),
+  _ => a == b,
+};
 
 final class _Checks<A extends Object> {
   _Checks(
@@ -250,12 +296,14 @@ final class _Checks<A extends Object> {
     if (repeat != null && repeat.safe) {
       yield _check('repeating it changes nothing', (input) async {
         final call = await _caller(_actor);
-        _accepted(await call(input), 'first');
+        final first = await call(input);
+        _accepted(first, 'first');
         await _unchanged(input, () async {
           final again = await call(input);
           repeat.refused
               ? _refused(again, repeat.error, 'when it was repeated')
               : _accepted(again, 'when it was repeated');
+          if (repeat.identical) _same(first, again, 'when it was repeated');
         });
       });
       if (repeat.key case final key?) {
@@ -359,55 +407,108 @@ final class _Checks<A extends Object> {
     Future<Object> Function(A actor)? callerId,
   ) => BehaviourCheck(
     '$id: ${fixture.name} changes the rows it says, and no others',
-    () async {
-      Future<Map<String, ({List<String> key, List<Json> rows})>> read() async =>
-          {
-            for (final table in fixture.stored!.keys)
-              table: readTableRows(await ask(tableRowsSql(table))),
-          };
-      final world = newWorld();
-      final input = await world.input(fixture);
-      final call = await _caller(_scenarioActor);
-      final before = await driver.state(id, input);
-      final rowsBefore = await read();
+    () => _stores(fixture, newWorld, ask, callerId, (call, input) async {
       final result = await call(input);
       _accepted(result, 'in its fixture');
-      final rowsAfter = await read();
-      final after = await driver.state(id, input);
-      if (before is Map && after is Map) {
-        for (final table in {...before.keys, ...after.keys}) {
-          if (jsonEncode(before[table]) != jsonEncode(after[table]) &&
-              !rowsBefore.containsKey(table)) {
-            _fail('changed $table, which its fixture does not say');
-          }
-        }
-      }
-      final expected = await world.stored(
-        fixture,
-        input,
-        result.body,
-        caller: _scenarioActor == anonymous
-            ? null
-            : await callerId?.call(actors[_scenarioActor]!),
-      );
-      for (final MapEntry(key: table, value: rows) in expected.entries) {
-        final found = RowChanges.between(
-          rowsBefore[table]!.rows,
-          rowsAfter[table]!.rows,
-          rowsAfter[table]!.key,
-        );
-        if (found.differenceFrom(
-              rows,
-              table,
-              strictColumns: options.strictRowChanges,
-            )
-            case final difference?) {
-          _fail(difference);
-        }
-      }
-    },
+      return result;
+    }),
     fixtureName: fixture.name,
   );
+
+  /// The stored check of [fixture], with the call sent twice at once through [race].
+  /// The rows must still change as declared, so a duplicate that slips past a check
+  /// made before the write, such as a missing unique index, fails.
+  BehaviourCheck storedOnce(
+    ScenarioFixture fixture,
+    ScenarioWorld Function() newWorld,
+    Future<Object?> Function(String sql) ask,
+    Future<Object> Function(A actor)? callerId,
+    RaceCalls race,
+  ) => BehaviourCheck(
+    '$id: ${fixture.name} changes the rows it says once, when it arrives '
+    'twice at once',
+    () => _stores(fixture, newWorld, ask, callerId, (call, input) async {
+      const when = 'when it arrived twice at once';
+      final results = await race(fixture.stored!.keys.toSet(), [
+        () => call(input),
+        () => call(input),
+      ]);
+      if (results.length != 2) _fail('got ${results.length} answers $when');
+      final repeat = traits.repeat!;
+      final accepted = [
+        for (final (index, result) in results.indexed)
+          if (result.status >= 200 && result.status < 300) index,
+      ];
+      if (repeat.refused) {
+        if (accepted.length != 1) {
+          _fail(
+            'answered ${results.map(_describe).join(' and ')} $when, '
+            'instead of one success and one refusal',
+          );
+        }
+        _refused(results[1 - accepted.single], repeat.error, when);
+        return results[accepted.single];
+      }
+      for (final result in results) {
+        _accepted(result, when);
+      }
+      if (repeat.identical) _same(results[0], results[1], when);
+      return results[0];
+    }),
+    fixtureName: fixture.name,
+  );
+
+  Future<void> _stores(
+    ScenarioFixture fixture,
+    ScenarioWorld Function() newWorld,
+    Future<Object?> Function(String sql) ask,
+    Future<Object> Function(A actor)? callerId,
+    Future<CallResult> Function(_Call call, Json input) act,
+  ) async {
+    Future<Map<String, ({List<String> key, List<Json> rows})>> read() async => {
+      for (final table in fixture.stored!.keys)
+        table: readTableRows(await ask(tableRowsSql(table))),
+    };
+    final world = newWorld();
+    final input = await world.input(fixture);
+    final call = await _caller(_scenarioActor);
+    final before = await driver.state(id, input);
+    final rowsBefore = await read();
+    final result = await act(call, input);
+    final rowsAfter = await read();
+    final after = await driver.state(id, input);
+    if (before is Map && after is Map) {
+      for (final table in {...before.keys, ...after.keys}) {
+        if (jsonEncode(before[table]) != jsonEncode(after[table]) &&
+            !rowsBefore.containsKey(table)) {
+          _fail('changed $table, which its fixture does not say');
+        }
+      }
+    }
+    final expected = await world.stored(
+      fixture,
+      input,
+      result.body,
+      caller: _scenarioActor == anonymous
+          ? null
+          : await callerId?.call(actors[_scenarioActor]!),
+    );
+    for (final MapEntry(key: table, value: rows) in expected.entries) {
+      final found = RowChanges.between(
+        rowsBefore[table]!.rows,
+        rowsAfter[table]!.rows,
+        rowsAfter[table]!.key,
+      );
+      if (found.differenceFrom(
+            rows,
+            table,
+            strictColumns: options.strictRowChanges,
+          )
+          case final difference?) {
+        _fail(difference);
+      }
+    }
+  }
 
   BehaviourCheck _check(String name, Future<void> Function(Json input) run) =>
       _preparedCheck(name, (prepared) => run(prepared.input));
@@ -488,6 +589,15 @@ final class _Checks<A extends Object> {
     }
     if (error != null && _errorOf(result) != error) {
       _fail('answered ${_describe(result)} instead of $error $when');
+    }
+  }
+
+  void _same(CallResult first, CallResult again, String when) {
+    if (first.status != again.status || !_sameJson(first.body, again.body)) {
+      _fail(
+        'answered ${again.status} ${jsonEncode(again.body)} $when, after '
+        '${first.status} ${jsonEncode(first.body)}',
+      );
     }
   }
 

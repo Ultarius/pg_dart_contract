@@ -31,7 +31,7 @@ String failureSitesSql(String function) {
   // Keep simple quoted codes for the literal first-argument check.
   return r'''
 select coalesce(jsonb_agg(jsonb_build_object('function', function, 'line', line, 'error', error)
-  order by function, line, error), '[]')
+  order by function collate "C", line, error collate "C"), '[]')
 from (
   select n.nspname || '.' || p.proname as function,
     1 + regexp_count(left(source.body, regexp_instr(source.body, $re$_CALL_$re$, 1, found.ord::int, 0, 'i') - 1), E'\n') as line,

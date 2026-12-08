@@ -491,7 +491,26 @@ Map<String, dynamic> $decoder(
             !type.input &&
             type.fields.any((field) => field.type.decodesInteger),
       )) {
-    out.writeln('''
+    // strictNumbers bounds every integer within what a JavaScript number holds
+    // exactly, so a larger one is refused before the web can round it.
+    out.writeln(
+      options.strictNumbers
+          ? '''
+
+int _jsonInteger(Object? value, String field) {
+  if (value is int && value >= -9007199254740991 && value <= 9007199254740991) {
+    return value;
+  }
+  if (value is double &&
+      value >= -9007199254740991.0 && value <= 9007199254740991.0 &&
+      value == value.truncateToDouble()) {
+    return value.toInt();
+  }
+  throw FormatException(
+    'Expected \$field to be an integer from -9007199254740991 to 9007199254740991',
+  );
+}'''
+          : '''
 
 int _jsonInteger(Object? value, String field) {
   if (value is int) return value;
@@ -501,7 +520,8 @@ int _jsonInteger(Object? value, String field) {
     return value.toInt();
   }
   throw FormatException('Expected \$field to be a representable integer');
-}''');
+}''',
+    );
   }
   if (out.toString().contains('_jsonValue<')) {
     out.writeln('''

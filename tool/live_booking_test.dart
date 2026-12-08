@@ -6,7 +6,6 @@ import 'package:http/http.dart' as http;
 import 'package:pg_dart_contract/pg_dart_contract.dart';
 import 'package:pg_dart_contract/postgres.dart';
 import 'package:pg_dart_contract/postgrest_testing.dart';
-import 'package:pg_dart_contract/project.dart';
 import 'package:postgres/postgres.dart' as pg;
 import 'package:test/test.dart';
 
@@ -331,6 +330,46 @@ options:
         },
       ],
     });
+  });
+
+  test('a duplicate request held at a table lock books once', () async {
+    final tenant = await _newId(db);
+    final slot = await _seedSlot(db, tenant);
+    final request = await _newId(db);
+    final harness = await openHarness(
+      tenant,
+      targetHandshake: bookingHandshake(tenant),
+    );
+    addTearDown(() async {
+      liveCoverage.addAll(harness.coverage.exercised);
+      await harness.close();
+    });
+    final preview = await harness.rpc(_Actor.member, 'quote_slot', {
+      'p_slot': slot,
+    }, (body) => (body as Map)['preview'] as String);
+    Future<CallResult> book() => harness.call(_Actor.member, 'book_slot', {
+      'p_slot': slot,
+      'p_request': request,
+      'p_preview': preview,
+    });
+    // The first call waits at the reservations lock while it holds the slot,
+    // and the second waits behind it. Both count before the lock goes.
+    final responses = await harness.raceOnTables(
+      ['booking_data.reservations'],
+      calls: [book, book],
+      queryContains: 'book_slot',
+    );
+    expect(responses.map((response) => response.status), [200, 200]);
+    expect(responses[0].body, responses[1].body);
+    final state = await _state(db, slot) as Map;
+    expect(state['reservations'], [
+      {
+        'id': (responses[0].body as Map)['reference'],
+        'request': request,
+        'total': '20.01',
+      },
+    ]);
+    expect(state['outbox'], hasLength(1));
   });
 
   test('harness refuses an unmarked database before the handshake', () async {

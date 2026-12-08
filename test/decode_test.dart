@@ -13,6 +13,12 @@ const _lenient = ContractOptions(
   rpcClass: 'ExampleRpc',
   unknownVariants: true,
 );
+const _strict = ContractOptions(
+  schema: 'example',
+  callerRole: 'visitor',
+  rpcClass: 'ExampleRpc',
+  strictNumbers: true,
+);
 
 Map<String, Object?> _object(
   Map<String, Object?> properties, {
@@ -384,6 +390,44 @@ void main() {
   }
 }
 ''');
+  });
+
+  test('strictNumbers refuses an integer that a JavaScript number cannot '
+      'hold exactly', () async {
+    const safe = 9007199254740991;
+    final snapshot = contract(
+      _object(
+        {
+          'count': {'type': 'integer', 'minimum': -safe, 'maximum': safe},
+        },
+        required: ['count'],
+      ),
+    );
+    await runGenerated(snapshot, r'''
+void main() {
+  const refused = 'Expected StatusResult.count to be an integer from -9007199254740991 to 9007199254740991';
+  final cases = <(Object?, String)>[
+    (9007199254740991, '9007199254740991'),
+    (-9007199254740991, '-9007199254740991'),
+    (12.0, '12'),
+    (9007199254740992, refused),
+    (-9007199254740992, refused),
+    (9007199254740993.0, refused),
+    (1e300, refused),
+    (1.5, refused),
+    ('12', refused),
+  ];
+  for (final (value, expected) in cases) {
+    String result;
+    try {
+      result = '${StatusResult.fromJson({'count': value}).count}';
+    } on FormatException catch (error) {
+      result = error.message;
+    }
+    if (result != expected) throw StateError('$value: $result');
+  }
+}
+''', _strict);
   });
 
   for (final generator in [options, _lenient]) {

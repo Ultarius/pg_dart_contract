@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:pg_dart_contract/compatibility_testing.dart';
 import 'package:pg_dart_contract/pg_dart_contract.dart';
@@ -9,6 +8,8 @@ import 'package:test/test.dart';
 import 'support.dart';
 
 void main() {
+  setUpAll(() => compileTool('pg_dart_contract'));
+
   test(
     'loads the configured baseline and isolates its package imports',
     () async {
@@ -124,10 +125,7 @@ void main(List<String> args) {
         ),
       );
 
-      final packages = (await Isolate.packageConfig)!.toFilePath();
-      final cli = await Process.run(Platform.resolvedExecutable, [
-        '--packages=$packages',
-        File('bin/pg_dart_contract.dart').absolute.path,
+      final cli = await runTool('pg_dart_contract', [
         'compat',
       ], workingDirectory: workspace.path);
       expect(cli.exitCode, 1);

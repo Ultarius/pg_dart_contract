@@ -87,6 +87,8 @@ Map<String, dynamic> _snapshot({bool breaking = false, bool wider = false}) =>
     ]);
 
 void main() {
+  setUpAll(() => compileTool('check_compatibility'));
+
   test('detects direction, recursive definitions, removals and stable error changes', () {
     final issues = contractCompatibility(
       _snapshot(),
@@ -568,9 +570,7 @@ void main() {
       for (final MapEntry(key: name, value: json) in files.entries) {
         await File('${directory.path}/$name').writeAsString(jsonEncode(json));
       }
-      return Process.run(Platform.resolvedExecutable, [
-        'run',
-        'pg_dart_contract:check_compatibility',
+      return runTool('check_compatibility', [
         for (final name in ['baseline', 'candidate', 'options'])
           '${directory.path}/$name.json',
       ]);

@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:pg_dart_contract/pg_dart_contract.dart';
+import 'package:pg_dart_contract/project.dart'
+    show generateDartCompatibilityMocks;
 import 'package:pg_dart_contract/src/model.dart' show dartLiteral;
 import 'package:test/test.dart';
 

@@ -12,10 +12,14 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The jobs run side by side, so a failing unit test never hides what the live
+# database checks or the web check would have found. Each job's time limit is
+# several times its usual run, and only stops a job that hangs.
 jobs:
   package:
-    name: Analysis, tests and live PostgREST
+    name: Analysis and tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dart-lang/setup-dart@v1
@@ -25,5 +29,30 @@ jobs:
       - run: dart format --output=none --set-exit-if-changed .
       - run: dart analyze --fatal-infos
       - run: dart test
+
+  live:
+    name: Live PostgreSQL and PostgREST
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.13.7
+      - run: dart pub get
       # PostgreSQL and PostgREST in containers, removed again by the script.
       - run: dart run tool/check_live.dart
+
+  web:
+    name: Generated code with no dependencies, on the web
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.13.7
+      - run: dart pub get
+      # Compiles a generated contract in an empty package, then runs one probe
+      # on the Dart VM and as JavaScript under the runner's Node.js.
+      - run: dart run tool/check_web.dart

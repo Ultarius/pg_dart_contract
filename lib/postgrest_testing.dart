@@ -10,7 +10,9 @@ import 'package:postgres/postgres.dart' as pg;
 
 import 'pg_dart_contract.dart';
 import 'postgres.dart';
-import 'project.dart';
+import 'src/contract_project.dart';
+
+export 'src/contract_project.dart' show ContractProject;
 
 /// Drives generated behavior checks over HTTP. Returning null from [claims]
 /// sends an anonymous request. The contract caller role is the default claim.
@@ -170,6 +172,11 @@ final class PostgrestTestHarness<A extends Object> {
   final ContractCoverage coverage;
   final String _databaseUrl;
 
+  /// Opens the database and the HTTP driver. [targetHandshake] proves that the
+  /// PostgREST server at [baseUrl] serves the database that [databaseUrl] opens,
+  /// so a suite that resets tables cannot reset one database while it calls
+  /// another. It is required unless [allowUnverifiedTarget] says that this suite
+  /// may run without that proof.
   static Future<PostgrestTestHarness<A>> open<A extends Object>({
     required Uri baseUrl,
     required PostgrestJwt jwt,
@@ -179,7 +186,15 @@ final class PostgrestTestHarness<A extends Object> {
     List<String>? stateSchemas,
     ContractCoverage? coverage,
     PostgrestTargetHandshake<A>? targetHandshake,
+    bool allowUnverifiedTarget = false,
   }) async {
+    if (targetHandshake == null && !allowUnverifiedTarget) {
+      throw ArgumentError(
+        'Supply targetHandshake, so the harness proves that $baseUrl serves '
+            'the test database, or pass allowUnverifiedTarget: true.',
+        'targetHandshake',
+      );
+    }
     final config = project ?? (await ContractProject.load()).single;
     final url =
         databaseUrl ?? Platform.environment[config.databaseUrlEnvironment];
@@ -282,6 +297,9 @@ final class PostgrestTestHarness<A extends Object> {
     return decode(result.body);
   }
 
+  /// The behaviour checks of the saved contract, with [scenarios] added. An
+  /// idempotent operation also races its stored fixtures through [raceOnTables].
+  /// [afterCheck] runs after each check that passes.
   List<BehaviourCheck> checks({
     required List<A> actors,
     required String Function(A) named,
@@ -289,6 +307,7 @@ final class PostgrestTestHarness<A extends Object> {
     Map<String, BehaviourFixture> fixtures = const {},
     Map<String, FixtureOutput> resolvers = const {},
     Future<Object> Function(A)? callerId,
+    Future<void> Function(BehaviourCheck check)? afterCheck,
   }) => behaviourChecks(
     mergeScenarioLayers(snapshot, scenarios),
     contract.options,
@@ -299,6 +318,8 @@ final class PostgrestTestHarness<A extends Object> {
     resolvers: resolvers,
     callerId: callerId,
     query: session.queryValue,
+    race: (tables, calls) => raceOnTables(tables, calls: calls),
+    afterCheck: afterCheck,
   );
 
   /// Starts each competing call under a separately held row lock. Releases the
@@ -309,7 +330,26 @@ final class PostgrestTestHarness<A extends Object> {
     required List<Future<T> Function()> calls,
     String? queryContains,
     bool exact = false,
-  }) async {
+  }) => _race(
+    calls,
+    queryContains,
+    (lock) => lock.lockRow(relation, where, exact: exact),
+  );
+
+  /// Starts each competing call while a separate transaction holds SHARE locks
+  /// on [relations], so reads go on and writes to them wait. Releases the locks
+  /// after the observer sees every call waiting, on them or behind another call.
+  Future<List<T>> raceOnTables<T>(
+    Iterable<String> relations, {
+    required List<Future<T> Function()> calls,
+    String? queryContains,
+  }) => _race(calls, queryContains, (lock) => lock.lockTables(relations));
+
+  Future<List<T>> _race<T>(
+    List<Future<T> Function()> calls,
+    String? queryContains,
+    Future<void> Function(PostgresTestSession lock) acquire,
+  ) async {
     if (calls.isEmpty) throw ArgumentError('Supply competing calls');
     final blocker = await pg.Connection.openFromUrl(_databaseUrl);
     try {
@@ -323,7 +363,7 @@ final class PostgrestTestHarness<A extends Object> {
           await blocker.runTx((tx) async {
             final lock = PostgresTestSession(tx);
             final pid = await lock.backendId();
-            await lock.lockRow(relation, where, exact: exact);
+            await acquire(lock);
             locked.complete();
             await session.waitForLockWaiters(
               pid,

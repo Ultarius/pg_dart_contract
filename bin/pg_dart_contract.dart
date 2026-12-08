@@ -6,6 +6,7 @@ import 'package:path/path.dart' as path;
 import 'package:pg_dart_contract/pg_dart_contract.dart';
 import 'package:pg_dart_contract/project.dart';
 import 'package:pg_dart_contract/src/compatibility_git.dart';
+import 'package:pg_dart_contract/src/verification_report.dart';
 
 Future<void> main(List<String> arguments) async {
   final parser = ArgParser()
@@ -13,14 +14,27 @@ Future<void> main(List<String> arguments) async {
     ..addOption('target')
     ..addFlag('help', abbr: 'h', negatable: false)
     ..addCommand('generate')
-    ..addCommand('check', ArgParser()..addFlag('offline', negatable: false))
-    ..addCommand('compat', ArgParser()..addOption('base'));
+    ..addCommand(
+      'check',
+      ArgParser()
+        ..addFlag('offline', negatable: false)
+        ..addOption('report'),
+    )
+    ..addCommand(
+      'compat',
+      ArgParser()
+        ..addOption('base')
+        ..addOption('report'),
+    );
+  VerificationReport? report;
+  String? reportFile;
   try {
     final args = parser.parse(arguments);
     if (args.flag('help') || (args.command == null && arguments.isEmpty)) {
       stdout.writeln(
         'dart run pg_dart_contract [--config FILE] [--target NAME] '
-        'generate | check [--offline] | compat [--base REF_OR_FILE]',
+        'generate | check [--offline] [--report FILE] '
+        '| compat [--base REF_OR_FILE] [--report FILE]',
       );
       return;
     }
@@ -30,6 +44,12 @@ Future<void> main(List<String> arguments) async {
         'Use generate, check, or compat (see --help)',
       );
     }
+    if (command.options.contains('report')) {
+      reportFile = command.option('report');
+      if (reportFile != null) {
+        report = VerificationReport(command.name!, arguments);
+      }
+    }
     final config = args.option('config')!;
     final target = args.option('target');
     final configured = await ContractProject.load(config);
@@ -38,7 +58,7 @@ Future<void> main(List<String> arguments) async {
     );
     if (command.name == 'compat') {
       if (command.option('base') case final base?) {
-        await _compat(configured, projects, base);
+        await _compat(configured, projects, base, report);
         if (projects.isEmpty && exitCode == 0) {
           throw FormatException('Unknown target $target');
         }
@@ -55,7 +75,7 @@ Future<void> main(List<String> arguments) async {
           (byBase[base] ??= []).add(project);
         }
         for (final entry in byBase.entries) {
-          await _compat(configured, entry.value, entry.key);
+          await _compat(configured, entry.value, entry.key, report);
         }
       }
       return;
@@ -65,6 +85,7 @@ Future<void> main(List<String> arguments) async {
     final offline = command.name == 'check' && command.flag('offline');
     final update = command.name == 'generate';
     final plans = <ContractProject, Map<String, String>>{};
+    final records = <ContractProject, ReportTarget?>{};
     final destinations = <String>{};
     for (final project in configured) {
       for (final name in project.artifactPaths) {
@@ -78,15 +99,35 @@ Future<void> main(List<String> arguments) async {
       stdout.writeln(
         '${project.name} (${offline ? 'saved' : 'live'} snapshot)',
       );
-      final artifacts = project.artifacts(
-        offline
+      final record = records[project] = report?.target(project.name);
+      final artifacts = await _run(record, () async {
+        final snapshot = offline
             ? await project.readSaved()
-            : await project.readLive(_url(project)),
-      );
+            : await project.readLive(_url(project));
+        return project.artifacts(snapshot);
+      });
       plans[project] = artifacts;
+      record?.facts.addAll({
+        'snapshot': {
+          'path': _portable(project.snapshot),
+          'source': offline ? 'saved' : 'live',
+          'sha256': sha256Text(artifacts[project.snapshot]!),
+        },
+        'artifacts': {
+          for (final MapEntry(:key, :value) in artifacts.entries)
+            if (key != project.snapshot) _portable(key): sha256Text(value),
+        },
+        'waivers': await projectWaivers(project),
+      });
     }
     for (final MapEntry(key: project, value: artifacts) in plans.entries) {
-      if (await project.sync(artifacts, update: update)) {
+      final record = records[project];
+      final synced = await _run(
+        record,
+        () => project.sync(artifacts, update: update),
+      );
+      record?.passed = synced;
+      if (synced) {
         final result = project.coverageFile == null
             ? 'zero contract gaps'
             : 'coverage checked';
@@ -95,17 +136,32 @@ Future<void> main(List<String> arguments) async {
         exitCode = 1;
       }
     }
-    if (!update && target == null && !await _checkOrphanedDart(plans)) {
+    if (!update && target == null && !await _checkOrphanedDart(plans, report)) {
       exitCode = 1;
     }
   } on Exception catch (error) {
+    report?.stoppedBy(error);
     stderr.writeln(error);
     exitCode = 1;
+  } catch (error) {
+    // A bug, which still fails the report before it ends the command.
+    report?.stoppedBy(error);
+    exitCode = 1;
+    rethrow;
+  } finally {
+    if (report != null) {
+      await report.write(reportFile!, passed: exitCode == 0);
+    }
   }
 }
 
+/// Runs [body], recorded under [target] when the command writes a report.
+Future<T> _run<T>(ReportTarget? target, Future<T> Function() body) =>
+    target == null ? body() : target.capture(body);
+
 Future<bool> _checkOrphanedDart(
   Map<ContractProject, Map<String, String>> plans,
+  VerificationReport? report,
 ) async {
   final expected = {
     for (final entry in plans.entries)
@@ -138,6 +194,7 @@ Future<bool> _checkOrphanedDart(
   }
   for (final name in orphans..sort()) {
     stderr.writeln('Orphaned pg_dart_contract artifact: $name');
+    report?.problems.add('Orphaned pg_dart_contract artifact: $name');
   }
   return orphans.isEmpty;
 }
@@ -163,12 +220,13 @@ Future<void> _compat(
   List<ContractProject> configured,
   Iterable<ContractProject> selected,
   String base,
+  VerificationReport? report,
 ) async {
   final local = File(base);
   if (await local.exists()) {
     final baseline = await local.readAsString();
     for (final project in selected) {
-      await _compare(project, baseline, project, base);
+      await _compare(project, baseline, project, base, report);
     }
     return;
   }
@@ -183,6 +241,9 @@ Future<void> _compat(
   );
   for (final name in removed.toList()..sort()) {
     stderr.writeln('target_removed:$name: Target was removed from the config');
+    report?.problems.add(
+      'target_removed:$name: Target was removed from the config',
+    );
     exitCode = 1;
   }
   for (final project in selected) {
@@ -190,7 +251,7 @@ Future<void> _compat(
     final baseline = await tree.read(
       baselineProject.file(baselineProject.snapshot).path,
     );
-    await _compare(project, baseline, baselineProject, base);
+    await _compare(project, baseline, baselineProject, base, report);
   }
 }
 
@@ -199,19 +260,38 @@ Future<void> _compare(
   String baseline,
   ContractProject baselineProject,
   String base,
+  VerificationReport? report,
 ) async {
-  final candidate = await project.readSaved();
-  final previous = jsonDecode(baseline) as Map<String, dynamic>;
-  final issues = contractCompatibility(
-    previous,
-    candidate,
-    project.optionsFor(candidate),
-    previousOptions: baselineProject.optionsFor(previous),
-  );
-  if (!await project.checkCompatibility(base, issues)) {
-    exitCode = 1;
-  } else {
+  final record = report?.target(project.name);
+  final passed = await _run(record, () async {
+    final candidate = await project.readSaved();
+    final previous = jsonDecode(baseline) as Map<String, dynamic>;
+    final issues = contractCompatibility(
+      previous,
+      candidate,
+      project.optionsFor(candidate),
+      previousOptions: baselineProject.optionsFor(previous),
+    );
+    record?.facts.addAll({
+      'base': base,
+      'baselineSha256': sha256Text(baseline),
+      'snapshot': {
+        'path': _portable(project.snapshot),
+        'sha256': sha256Text(encodeSnapshot(candidate)),
+      },
+      'issues': [
+        for (final issue in issues)
+          {'issue': '$issue', 'fingerprint': ?issue.fingerprint},
+      ],
+      'waivers': await projectWaivers(project, compatibility: true),
+    });
+    if (!await project.checkCompatibility(base, issues)) return false;
     project.artifacts(candidate);
-    if (!await project.checkCoverage(candidate, update: false)) exitCode = 1;
-  }
+    return project.checkCoverage(candidate, update: false);
+  });
+  record?.passed = passed;
+  if (!passed) exitCode = 1;
 }
+
+/// [name] with forward slashes, so a report reads the same from any system.
+String _portable(String name) => path.posix.joinAll(path.split(name));

@@ -3,13 +3,15 @@ import 'dart:io';
 
 import 'package:path/path.dart' as path;
 
-import 'project.dart';
 import 'src/compatibility.dart';
 import 'src/compatibility_git.dart';
+import 'src/contract_project.dart';
 import 'src/model.dart' show dartLiteral;
 import 'src/options.dart';
 import 'src/snapshot.dart';
 import 'src/validation.dart';
+
+export 'src/contract_project.dart' show ContractProject;
 
 typedef CompatibilityComparison = ({
   List<CompatibilityIssue> issues,

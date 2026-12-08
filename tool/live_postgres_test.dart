@@ -563,13 +563,28 @@ snapshot: contract.json
       path: '/notes',
       queryParameters: {'sslmode': 'disable'},
     ).toString();
-    final harness = await PostgrestTestHarness.open<String>(
-      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
-      jwt: PostgrestJwt.hs256('local-only-harness-test-signing-key'),
-      claims: (_) => null,
-      project: project,
-      databaseUrl: url,
+    Future<PostgrestTestHarness<String>> open({bool unverified = false}) =>
+        PostgrestTestHarness.open<String>(
+          baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+          jwt: PostgrestJwt.hs256('local-only-harness-test-signing-key'),
+          claims: (_) => null,
+          project: project,
+          databaseUrl: url,
+          allowUnverifiedTarget: unverified,
+        );
+    // A stub server cannot read the challenge back, so only an explicit
+    // opt-out opens it.
+    await expectLater(
+      open(),
+      throwsA(
+        isArgumentError.having(
+          (error) => error.message,
+          'message',
+          contains('Supply targetHandshake'),
+        ),
+      ),
     );
+    final harness = await open(unverified: true);
     addTearDown(harness.close);
     expect(await harness.rpc('visitor', 'status', {}, (body) => body), isNull);
     await expectLater(harness.driver.state('status', {}), throwsStateError);
@@ -1221,7 +1236,661 @@ Future<void> main() async {
       ]);
     },
   );
+
+  test('the snapshot lists API relations that roles can reach', () async {
+    await db.execute(r'''
+      create schema helper_exposed;
+      create role helper_exposed_guest nologin;
+      create role helper_exposed_member nologin;
+      create role helper_exposed_group nologin;
+      grant helper_exposed_group to helper_exposed_member;
+      grant usage on schema helper_exposed to helper_exposed_guest, helper_exposed_member;
+      create function helper_exposed.status() returns jsonb language sql as $$ select '{"ok":true}'::jsonb $$;
+      grant execute on function helper_exposed.status() to helper_exposed_guest, helper_exposed_member;
+      create table helper_exposed.prices (id int primary key, amount_cents bigint, note text);
+      alter table helper_exposed.prices enable row level security;
+      grant select on helper_exposed.prices to helper_exposed_guest;
+      grant update (note) on helper_exposed.prices to helper_exposed_group;
+      create view helper_exposed.invoker with (security_invoker = on) as select 1 as one;
+      grant select on helper_exposed.invoker to public;
+      create view helper_exposed.owner as select 1 as one;
+      grant delete, insert on helper_exposed.owner to helper_exposed_member;
+      create table helper_exposed.internal (id int);
+      -- An invoker view still reads with its owner's rights wherever it reads a
+      -- view that does, however deep that view sits in another schema.
+      create schema helper_hidden;
+      create table helper_hidden.ledger (id int, amount_cents bigint);
+      create view helper_hidden.costs as select id, amount_cents from helper_hidden.ledger;
+      create view helper_hidden.totals with (security_invoker = on) as
+        select sum(amount_cents) as amount_cents from helper_hidden.costs;
+      create view helper_exposed.costs with (security_invoker = on) as
+        select amount_cents from helper_hidden.totals;
+      grant select on helper_exposed.costs to helper_exposed_guest;
+      create materialized view helper_exposed.ranked as select 1 as one;
+      grant select on helper_exposed.ranked to helper_exposed_guest;
+    ''', queryMode: pg.QueryMode.simple);
+    addTearDown(
+      () => db.execute(r'''
+        drop schema helper_exposed cascade;
+        drop schema helper_hidden cascade;
+        drop role helper_exposed_guest;
+        drop role helper_exposed_member;
+        drop role helper_exposed_group;
+      ''', queryMode: pg.QueryMode.simple),
+    );
+    ContractProject project(String extra) => ContractProject.parse('''
+name: exposed
+api_schema: helper_exposed
+caller_role: helper_exposed_guest
+coverage_file: gaps.json
+$extra
+''', configPath: 'pg_dart_contract.yaml').single;
+    final url = Uri(
+      scheme: 'postgresql',
+      userInfo:
+          'postgres:${Uri.encodeComponent(_environment('CONTRACT_TEST_DB_PASSWORD'))}',
+      host: '127.0.0.1',
+      port: address.port,
+      path: '/notes',
+      queryParameters: {'sslmode': 'disable'},
+    ).toString();
+
+    final snapshot = await project('').readLive(url);
+    expect(snapshot['apiRelations'], {
+      'helper_exposed.costs': {
+        'kind': 'view',
+        'access': {
+          'helper_exposed_guest': ['SELECT'],
+        },
+        'securityInvoker': true,
+        'readsDefinerViews': ['helper_hidden.costs'],
+      },
+      'helper_exposed.internal': {
+        'kind': 'table',
+        'access': <String, Object?>{},
+        'rowSecurity': false,
+      },
+      'helper_exposed.invoker': {
+        'kind': 'view',
+        'access': {
+          'PUBLIC': ['SELECT'],
+          'helper_exposed_guest': ['SELECT'],
+          'helper_exposed_member': ['SELECT'],
+        },
+        'securityInvoker': true,
+      },
+      'helper_exposed.owner': {
+        'kind': 'view',
+        'access': {
+          'helper_exposed_member': ['INSERT', 'DELETE'],
+        },
+        'securityInvoker': false,
+      },
+      'helper_exposed.prices': {
+        'kind': 'table',
+        'access': {
+          'helper_exposed_guest': ['SELECT'],
+          'helper_exposed_member': ['UPDATE'],
+        },
+        'rowSecurity': true,
+      },
+      'helper_exposed.ranked': {
+        'kind': 'materialized view',
+        'access': {
+          'helper_exposed_guest': ['SELECT'],
+        },
+      },
+    });
+    Matcher refusal(List<Matcher> parts) => throwsA(
+      isA<FormatException>().having(
+        (error) => error.message,
+        'message',
+        allOf(parts),
+      ),
+    );
+    expect(
+      () => project('').artifacts(snapshot),
+      refusal([
+        contains(
+          'helper_exposed.prices is served by PostgREST to '
+          'helper_exposed_guest (SELECT), helper_exposed_member (UPDATE).',
+        ),
+        contains('helper_exposed.invoker is served'),
+        contains('helper_exposed.owner is served'),
+        contains('helper_exposed.costs is served'),
+        contains('helper_exposed.ranked is served'),
+        isNot(contains('helper_exposed.internal')),
+      ]),
+    );
+    const exposed = '''
+exposed_relations: [helper_exposed.prices, helper_exposed.invoker,
+  helper_exposed.owner, helper_exposed.costs, helper_exposed.ranked]
+''';
+    expect(
+      () => project(exposed).artifacts(snapshot),
+      refusal([
+        startsWith('Security checks of exposed'),
+        contains(
+          "definer_view:helper_exposed.owner: helper_exposed.owner runs with its owner's rights",
+        ),
+        contains(
+          'definer_view:helper_exposed.ranked: helper_exposed.ranked is a '
+          'materialized view',
+        ),
+        contains(
+          'definer_view:helper_hidden.costs: helper_exposed.costs reads '
+          "helper_hidden.costs, which runs with its owner's rights.",
+        ),
+        isNot(contains('definer_view:helper_exposed.invoker')),
+        isNot(contains('definer_view:helper_exposed.costs')),
+        isNot(contains('definer_view:helper_hidden.totals')),
+      ]),
+    );
+    final listed = project('''
+$exposed
+security_waivers:
+  definer_view:helper_exposed.owner: {reason: Returns a constant., owner: data}
+  definer_view:helper_exposed.ranked: {reason: Public ranking., owner: data}
+  definer_view:helper_hidden.costs: {reason: Only totals leave it., owner: data}
+''');
+    expect(listed.artifacts(snapshot), contains(listed.snapshot));
+
+    await db.execute(
+      'drop table helper_exposed.prices, helper_exposed.internal; '
+      'drop view helper_exposed.invoker, helper_exposed.owner, helper_exposed.costs; '
+      'drop materialized view helper_exposed.ranked',
+      queryMode: pg.QueryMode.simple,
+    );
+    expect(
+      (await project('').readLive(url)).containsKey('apiRelations'),
+      isFalse,
+    );
+  });
+
+  test('the snapshot records definers, writable schemas and privileged roles', () async {
+    await db.execute(r'''
+      create role helper_secure_guest nologin;
+      create role helper_secure_owner nologin;
+      create role helper_secure_admin nologin bypassrls;
+      grant helper_secure_admin to helper_secure_guest;
+      create schema helper_secure authorization helper_secure_owner;
+      grant usage on schema helper_secure to helper_secure_guest;
+      create schema helper_shared;
+      grant usage, create on schema helper_shared to helper_secure_guest;
+      -- Safe: its own schema, which only its owner may write to, then pg_temp.
+      create function helper_secure.pinned() returns jsonb language sql security definer
+        set search_path = helper_secure, pg_temp as $$ select '{}'::jsonb $$;
+      alter function helper_secure.pinned() owner to helper_secure_owner;
+      revoke execute on function helper_secure.pinned() from public;
+      grant execute on function helper_secure.pinned() to helper_secure_guest;
+      create function helper_secure.shared() returns jsonb language sql security definer
+        set search_path = helper_shared, public as $$ select '{}'::jsonb $$;
+      alter function helper_secure.shared() owner to helper_secure_owner;
+      create function helper_secure.unset() returns jsonb language sql security definer
+        as $$ select '{}'::jsonb $$;
+      -- Nobody but its owner may run it, so nothing records it.
+      create function helper_secure.hidden() returns jsonb language sql security definer
+        as $$ select '{}'::jsonb $$;
+      revoke execute on function helper_secure.hidden() from public;
+    ''', queryMode: pg.QueryMode.simple);
+    addTearDown(
+      () => db.execute(r'''
+        drop schema helper_secure cascade;
+        drop schema helper_shared cascade;
+        drop role helper_secure_guest;
+        drop role helper_secure_owner;
+        drop role helper_secure_admin;
+      ''', queryMode: pg.QueryMode.simple),
+    );
+    ContractProject project(String extra) => ContractProject.parse('''
+name: secure
+api_schema: helper_secure
+caller_role: helper_secure_guest
+coverage_file: gaps.json
+$extra
+''', configPath: 'pg_dart_contract.yaml').single;
+
+    final snapshot = await project('').readLive(_url(address));
+    final security = snapshot['security'] as Map<String, dynamic>;
+    expect(
+      {
+        for (final MapEntry(:key, :value)
+            in (security['definers'] as Map<String, dynamic>).entries)
+          if (key.startsWith('helper_secure.')) key: value,
+      },
+      {
+        'helper_secure.pinned()': {
+          'owner': 'helper_secure_owner',
+          'searchPath': 'helper_secure, pg_temp',
+        },
+        'helper_secure.shared()': {
+          'owner': 'helper_secure_owner',
+          'searchPath': 'helper_shared, public',
+          'publicExecute': true,
+        },
+        'helper_secure.unset()': {
+          'owner': 'postgres',
+          'superuserOwner': true,
+          'publicExecute': true,
+        },
+      },
+    );
+    // Its owner may write to helper_secure, but an owner is not an API role.
+    final writable = security['writableSchemas'] as Map<String, dynamic>;
+    expect(writable['helper_shared'], ['helper_secure_guest']);
+    expect(writable, isNot(contains('helper_secure')));
+    expect(security['privilegedRoles'], {
+      'helper_secure_guest': ['member of helper_secure_admin (BYPASSRLS)'],
+    });
+
+    const keys = [
+      'privileged_role:helper_secure_guest',
+      'public_definer:helper_secure.shared()',
+      'public_definer:helper_secure.unset()',
+      'search_path:helper_secure.shared()',
+      'search_path:helper_secure.unset()',
+      'superuser_definer:helper_secure.unset()',
+    ];
+    expect(
+      () => project('').artifacts(snapshot),
+      throwsA(
+        isA<FormatException>().having(
+          (error) => error.message,
+          'message',
+          allOf([
+            for (final key in keys) contains('\n  $key: '),
+            contains(
+              'search_path:helper_secure.shared(): helper_secure.shared() is '
+              'SECURITY DEFINER and its search_path includes helper_shared, '
+              'where helper_secure_guest may create objects',
+            ),
+            contains(
+              'helper_secure.shared() is SECURITY DEFINER and its search_path '
+              'does not end with pg_temp',
+            ),
+            contains(
+              'privileged_role:helper_secure_guest: API role '
+              'helper_secure_guest is member of helper_secure_admin '
+              '(BYPASSRLS)',
+            ),
+            isNot(contains('pinned')),
+            isNot(contains('hidden')),
+          ]),
+        ),
+      ),
+    );
+    final waived = project('''
+security_waivers:
+${keys.map((key) => '  $key: {reason: Fixed in the next migration., expires: 2999-12-31}').join('\n')}
+''');
+    expect(waived.artifacts(snapshot), contains(waived.snapshot));
+  });
+
+  test('opt-in audits find definers, privileged roles, default grants, '
+      'mutable ledgers and wall-clock reads', () async {
+    await db.execute(r'''
+      create role helper_audit_web nologin;
+      create role helper_audit_admin nologin bypassrls;
+      create role helper_audit_owner nologin;
+      create role helper_audit_keeper nologin;
+      create role helper_audit_deployer login;
+      grant helper_audit_admin to helper_audit_web;
+      grant helper_audit_owner to helper_audit_deployer;
+      create schema helper_audit authorization helper_audit_owner;
+      create schema helper_audit_open;
+      grant usage, create on schema helper_audit_open to helper_audit_web;
+      create function helper_audit.safe() returns int language sql security definer
+        set search_path = helper_audit, pg_temp as $$ select 1 $$;
+      alter function helper_audit.safe() owner to helper_audit_owner;
+      create function helper_audit.open() returns int language sql security definer
+        set search_path = helper_audit_open, pg_temp as $$ select 1 $$;
+      create function helper_audit.loose() returns int language sql security definer
+        as $$ select 1 $$;
+      alter default privileges for role helper_audit_owner in schema helper_audit
+        grant select, insert on tables to helper_audit_web;
+      alter default privileges for role helper_audit_owner in schema helper_audit
+        grant usage on sequences to public;
+      alter default privileges for role helper_audit_owner
+        revoke execute on functions from public;
+      create table helper_audit.accounts (id int primary key);
+      create table helper_audit.ledger (
+        id int primary key,
+        account_id int references helper_audit.accounts on delete cascade,
+        amount bigint not null, at timestamptz not null default now(),
+        constraint not_future check (at <= now()));
+      alter table helper_audit.ledger owner to helper_audit_owner;
+      grant select, insert, update (amount) on helper_audit.ledger to helper_audit_web;
+      create function helper_audit.refuse() returns trigger language plpgsql as $$
+        begin raise exception 'append-only'; end $$;
+      create trigger ledger_no_delete before delete on helper_audit.ledger
+        for each row execute function helper_audit.refuse();
+      create trigger ledger_no_truncate before truncate on helper_audit.ledger
+        execute function helper_audit.refuse();
+      alter table helper_audit.ledger disable trigger ledger_no_truncate;
+      create table helper_audit.journal (id int primary key, amount bigint not null);
+      alter table helper_audit.journal owner to helper_audit_keeper;
+      grant select, insert on helper_audit.journal to helper_audit_web;
+      create trigger journal_guard before update or delete on helper_audit.journal
+        for each row execute function helper_audit.refuse();
+      create trigger journal_no_truncate before truncate on helper_audit.journal
+        execute function helper_audit.refuse();
+      create policy recent on helper_audit.journal
+        using (id < extract(epoch from current_timestamp));
+      create function helper_audit.clock() returns timestamptz language sql stable
+        as $$ select now() $$;
+      create function helper_audit.stamp() returns timestamptz language plpgsql as $$
+begin
+  -- now() in a comment is not a read
+  perform 'now()';
+  perform helper_audit.clock();
+  return pg_catalog.clock_timestamp();
+end $$;
+      create function helper_audit.today() returns date language sql stable
+        begin atomic select current_date; end;
+      create view helper_audit.recent as
+        select id from helper_audit.journal where id > extract(epoch from now());
+    ''', queryMode: pg.QueryMode.simple);
+    addTearDown(
+      () => db.execute(r'''
+        drop schema helper_audit cascade;
+        drop schema helper_audit_open cascade;
+        drop owned by helper_audit_owner, helper_audit_keeper;
+        drop role helper_audit_web, helper_audit_admin, helper_audit_owner,
+          helper_audit_keeper, helper_audit_deployer;
+      ''', queryMode: pg.QueryMode.simple),
+    );
+    final audit = PostgresPrivilegeAudit(db);
+
+    final definers = await audit.unsafeDefinerSearchPaths(
+      ['helper_audit'],
+      roles: ['helper_audit_web'],
+    );
+    expect(definers.keys, ['helper_audit.loose()', 'helper_audit.open()']);
+    expect(
+      definers['helper_audit.loose()']!.single,
+      contains('no search_path'),
+    );
+    expect(
+      definers['helper_audit.open()']!.single,
+      contains('includes helper_audit_open, where helper_audit_web may create'),
+    );
+
+    expect(
+      await audit.privilegedRoles([
+        'helper_audit_web',
+        'helper_audit_owner',
+        'postgres',
+        'helper_audit_missing',
+      ]),
+      {
+        'helper_audit_web': ['member of helper_audit_admin (BYPASSRLS)'],
+        'postgres': ['SUPERUSER', 'BYPASSRLS'],
+      },
+    );
+
+    bool ours(String line) => line.startsWith('helper_audit_owner ');
+    expect((await audit.defaultPrivileges()).where(ours), [
+      'helper_audit_owner grants INSERT, SELECT on tables in helper_audit to '
+          'helper_audit_web',
+      'helper_audit_owner grants USAGE on sequences in helper_audit to PUBLIC',
+    ]);
+    expect(
+      (await audit.defaultPrivileges(grantees: ['helper_audit_owner']))
+          .where(ours),
+      [
+        'helper_audit_owner grants USAGE on sequences in helper_audit to '
+            'PUBLIC',
+      ],
+    );
+
+    expect(
+      await audit.appendOnlyProblems(
+        'helper_audit.ledger',
+        roles: ['helper_audit_web'],
+      ),
+      [
+        'helper_audit_web may UPDATE',
+        'no enabled trigger fires on TRUNCATE',
+        'no enabled trigger fires on UPDATE',
+        'foreign key ledger_account_id_fkey changes its rows when '
+            'helper_audit.accounts changes: FOREIGN KEY (account_id) '
+            'REFERENCES helper_audit.accounts(id) ON DELETE CASCADE',
+        'helper_audit_deployer can log in and act as its owner '
+            'helper_audit_owner',
+      ],
+    );
+    expect(
+      await audit.appendOnlyProblems(
+        'helper_audit.journal',
+        roles: ['helper_audit_web'],
+      ),
+      isEmpty,
+    );
+
+    final reads = await audit.wallClockReads(['helper_audit']);
+    expect(reads, [
+      'check helper_audit.ledger.not_future: now()',
+      'default helper_audit.ledger.at: now()',
+      'policy helper_audit.journal.recent: current_timestamp',
+      'routine helper_audit.clock line 1: now()',
+      'routine helper_audit.stamp line 6: clock_timestamp()',
+      matches(r'^routine helper_audit\.today line \d+: current_date$'),
+      'view helper_audit.recent: now()',
+    ]);
+    expect(
+      await audit.wallClockReads(
+        ['helper_audit'],
+        allow: {'helper_audit.clock', 'helper_audit.ledger.at'},
+      ),
+      [
+        for (final line in reads)
+          if (!line.contains('helper_audit.clock ') &&
+              !line.contains('ledger.at:'))
+            line,
+      ],
+    );
+
+    final installable =
+        (await db.execute(
+          "select exists (select from pg_catalog.pg_available_extensions where name = 'plpgsql_check')",
+        )).single.single ==
+        true;
+    if (!installable) {
+      await expectLater(
+        audit.plpgsqlCheck(['helper_audit']),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            contains('plpgsql_check is not installed'),
+          ),
+        ),
+      );
+      return;
+    }
+    await db.execute(r'''
+      create extension if not exists plpgsql_check;
+      create function helper_audit.broken() returns bigint language plpgsql as $$
+        begin return (select missing from helper_audit.journal limit 1); end $$;
+    ''', queryMode: pg.QueryMode.simple);
+    addTearDown(() => db.execute('drop extension if exists plpgsql_check'));
+    expect(
+      await audit.plpgsqlCheck(['helper_audit']),
+      contains(
+        allOf(startsWith('error helper_audit.broken()'), contains('missing')),
+      ),
+    );
+  });
+
+  test('a role with only the grants of doc/capture_role.sql captures and '
+      'audits what a superuser does', () async {
+    addTearDown(
+      () => db.execute(r'''
+        do $$ begin
+          if exists (select from pg_catalog.pg_roles where rolname = 'helper_capture') then
+            drop owned by helper_capture;
+          end if;
+        end $$;
+        drop role if exists helper_capture;
+        drop schema if exists helper_capture_api, helper_capture_app,
+          helper_capture_meta cascade;
+        drop role if exists helper_capture_guest, helper_capture_auditor,
+          helper_capture_owner;
+      ''', queryMode: pg.QueryMode.simple),
+    );
+    await db.execute(r'''
+      create role helper_capture_guest nologin;
+      create role helper_capture_auditor nologin;
+      create role helper_capture_owner nologin;
+      create schema helper_capture_api;
+      create schema helper_capture_app;
+      create schema helper_capture_meta;
+      create type helper_capture_app.state as enum ('ready', 'done');
+      create table helper_capture_app.items (id integer primary key, title text,
+        state helper_capture_app.state not null);
+      create table helper_capture_meta.errors (code text primary key, http_status int not null);
+      insert into helper_capture_meta.errors values ('gone', 404);
+      create table helper_capture_meta.actors (name text primary key);
+      insert into helper_capture_meta.actors values ('clerk');
+      create table helper_capture_meta.traits (operation text primary key, traits jsonb not null);
+      insert into helper_capture_meta.traits values ('get_item', '{"roles":["clerk"]}'),
+        ('list_items', '{"roles":["clerk"]}'), ('pay', '{"roles":["clerk"]}');
+      create function helper_capture_app.fail(code text) returns void language plpgsql as $$
+      begin raise exception using errcode = 'PT404', message = code, hint = code; end $$;
+      create function helper_capture_api.get_item() returns jsonb language plpgsql stable as $$
+      begin perform helper_capture_app.fail('gone'); return null; end $$;
+      create function helper_capture_api.list_items() returns table (id integer, title text)
+        language sql stable as $$ select id, title from helper_capture_app.items $$;
+      create function helper_capture_api.pay() returns jsonb language sql security definer
+        set search_path = helper_capture_app, pg_temp as $$ select '{}'::jsonb $$;
+      alter function helper_capture_api.pay() owner to helper_capture_owner;
+      revoke execute on function helper_capture_api.pay() from public;
+      grant execute on function helper_capture_api.pay() to helper_capture_guest;
+      create view helper_capture_api.items with (security_invoker = on) as
+        select id, title from helper_capture_app.items;
+      grant usage on schema helper_capture_api to helper_capture_guest, helper_capture_auditor;
+      grant select on helper_capture_api.items to helper_capture_guest;
+    ''', queryMode: pg.QueryMode.simple);
+    final password = 'capture-${DateTime.now().microsecondsSinceEpoch}';
+    await db.execute(
+      _psql(await File('doc/capture_role.sql').readAsString(), {
+        'capture_role': 'helper_capture',
+        'DBNAME': 'notes',
+        'named_schema': 'helper_capture_app',
+        'meta_schema': 'helper_capture_meta',
+      }),
+      queryMode: pg.QueryMode.simple,
+    );
+    await db.execute("alter role helper_capture password '$password'");
+
+    ContractProject project() => ContractProject.parse('''
+name: helper_capture
+api_schema: helper_capture_api
+caller_role: helper_capture_guest
+audit_roles: [helper_capture_auditor]
+table_schemas: [helper_capture_app]
+meta_schema: helper_capture_meta
+failure_function: helper_capture_app.fail
+exposed_relations: [helper_capture_api.items]
+''', configPath: 'pg_dart_contract.yaml').single;
+    final asCaptureRole = _url(
+      address,
+      user: 'helper_capture',
+      password: password,
+    );
+    final expected = await project().readLive(_url(address));
+    // The capture reaches what this test is about.
+    expect(expected['operationErrors'], containsPair('get_item', ['gone']));
+    expect((expected['tables'] as Map).keys, ['helper_capture_app.items']);
+    expect(expected['actors'], ['clerk']);
+    expect(
+      (expected['apiRelations'] as Map).keys,
+      contains('helper_capture_api.items'),
+    );
+    expect(
+      (expected['security'] as Map)['definers'],
+      contains('helper_capture_api.pay()'),
+    );
+    expect(
+      encodeSnapshot(await project().readLive(asCaptureRole)),
+      encodeSnapshot(expected),
+    );
+
+    final reader = await pg.Connection.openFromUrl(asCaptureRole);
+    addTearDown(reader.close);
+    final role = await reader.execute(
+      'select rolsuper, rolbypassrls from pg_catalog.pg_roles '
+      'where rolname = current_user',
+    );
+    expect(role.single, [false, false]);
+    // It can't write, whatever transaction it runs in.
+    await expectLater(
+      reader.execute('create temporary table helper_capture_write (id int)'),
+      throwsA(
+        isA<pg.ServerException>().having(
+          (error) => error.code,
+          'code',
+          '25006',
+        ),
+      ),
+    );
+    final low = PostgresPrivilegeAudit(reader);
+    final full = PostgresPrivilegeAudit(db);
+    Future<void> same(
+      Future<Object?> Function(PostgresPrivilegeAudit audit) run,
+    ) async => expect(await run(low), await run(full));
+    await same(
+      (audit) => audit.unsafeDefinerSearchPaths(
+        ['helper_capture_api'],
+        roles: ['helper_capture_guest'],
+      ),
+    );
+    await same(
+      (audit) => audit.privilegedRoles([
+        'helper_capture_guest',
+        'helper_capture_auditor',
+      ]),
+    );
+    await same((audit) => audit.defaultPrivileges());
+    await same(
+      (audit) => audit.appendOnlyProblems(
+        'helper_capture_app.items',
+        roles: ['helper_capture_guest'],
+      ),
+    );
+    await same(
+      (audit) =>
+          audit.wallClockReads(['helper_capture_app', 'helper_capture_api']),
+    );
+    await same(
+      (audit) => audit.definersOwnedBySuperuser(['helper_capture_api']),
+    );
+    await same(
+      (audit) => audit.publiclyExecutableFunctions(['helper_capture_api']),
+    );
+  });
 }
+
+/// [script] as psql would run it, with each `:"name"` in it replaced by the
+/// identifier in [variables].
+String _psql(String script, Map<String, String> variables) =>
+    script.replaceAllMapped(RegExp(r':"([A-Za-z_][A-Za-z0-9_]*)"'), (match) {
+      final value =
+          variables[match[1]] ??
+          (throw ArgumentError('Set the psql variable ${match[1]}'));
+      return '"${value.replaceAll('"', '""')}"';
+    });
+
+/// A connection string for the live database, as [user].
+String _url(Uri address, {String user = 'postgres', String? password}) => Uri(
+  scheme: 'postgresql',
+  userInfo:
+      '$user:${Uri.encodeComponent(password ?? _environment('CONTRACT_TEST_DB_PASSWORD'))}',
+  host: '127.0.0.1',
+  port: address.port,
+  path: '/notes',
+  queryParameters: {'sslmode': 'disable'},
+).toString();
 
 Future<Object?> _source(PostgresTestSession session, String function) async {
   final [schema, name] = function.split('.');

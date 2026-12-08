@@ -1,15 +1,18 @@
+import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:pg_dart_contract/pg_dart_contract.dart';
 
 import 'package:pg_dart_contract/project.dart';
+import 'package:pg_dart_contract/src/verification_report.dart' show sha256Text;
 import 'package:pg_dart_contract/src/waivers.dart';
 import 'package:test/test.dart';
 
 import 'support.dart';
 
 void main() {
+  setUpAll(() => compileTool('pg_dart_contract'));
+
   test(
     'coverage files require reviewed waivers before artifacts are written',
     () async {
@@ -78,14 +81,17 @@ require_waiver_review: true
     },
   );
 
-  test('waivers need review fields unless a project turns that off', () async {
+  test('waivers need review fields unless a project turns that off, and expire either way', () async {
     final directory = await Directory.systemTemp.createTemp('contract-review-');
     addTearDown(() => directory.delete(recursive: true));
     final snapshot = contract({'type': 'string'})
       ..['actors'] = ['anonymous']
       ..['operationErrors'] = {'status': <String>[]};
 
-    Future<bool> syncWith(String review) async {
+    Future<bool> syncWith(
+      String review, [
+      Map<String, Object?> fields = const {},
+    ]) async {
       final project = ContractProject.parse('''
 name: example
 api_schema: example
@@ -104,6 +110,7 @@ $review
                   'traits': {
                     'gap': gap,
                     'reason': 'Covered by the login test.',
+                    ...fields,
                   },
                 },
               },
@@ -114,6 +121,23 @@ $review
 
     expect(await syncWith(''), isFalse);
     expect(await syncWith('require_waiver_review: false'), isTrue);
+    // A date that someone wrote down still ends the waiver.
+    expect(
+      await syncWith('require_waiver_review: false', {'expires': '2000-01-01'}),
+      isFalse,
+    );
+    expect(
+      await syncWith('require_all_waiver_fields: true', {'owner': 'platform'}),
+      isFalse,
+    );
+    expect(
+      await syncWith('require_all_waiver_fields: true', {
+        'owner': 'platform',
+        'review': 'SEC-12',
+        'expires': '2999-12-31',
+      }),
+      isTrue,
+    );
   });
 
   test('waiver expiry includes the named UTC day across offsets', () {
@@ -162,15 +186,16 @@ accepted_breaks: accepted_breaks.json
         );
       }
 
-      final packages = (await Isolate.packageConfig)!.toFilePath();
-      Future<ProcessResult> compat() =>
-          Process.run(Platform.resolvedExecutable, [
-            '--packages=$packages',
-            File('bin/pg_dart_contract.dart').absolute.path,
+      Future<ProcessResult> compat([String? report]) =>
+          runTool('pg_dart_contract', [
             'compat',
             '--base',
             'release.json',
+            if (report != null) ...['--report', report],
           ], workingDirectory: directory.path);
+      Future<Map<String, dynamic>> readReport(String name) async =>
+          jsonDecode(await File('${directory.path}/$name').readAsString())
+              as Map<String, dynamic>;
 
       final entry = {
         'fingerprint': issue.fingerprint,
@@ -179,9 +204,32 @@ accepted_breaks: accepted_breaks.json
       };
       await writeWaivers([]);
       expect(await project.checkCompatibility('release.json', issues), isFalse);
-      final unapproved = await compat();
+      final unapproved = await compat('reports/refused.json');
       expect(unapproved.exitCode, 1);
       expect(unapproved.stderr, contains('fingerprint: ${issue.fingerprint}'));
+      final refused = await readReport('reports/refused.json');
+      expect(refused['command'], 'compat');
+      expect(refused['passed'], isFalse);
+      expect(refused['targets'], [
+        {
+          'name': 'example',
+          'base': 'release.json',
+          'baselineSha256': sha256Text(await baseline.readAsString()),
+          'snapshot': {
+            'path': 'current.json',
+            'sha256': sha256Text(encodeSnapshot(current)),
+          },
+          'issues': [
+            {'issue': '$issue', 'fingerprint': issue.fingerprint},
+          ],
+          'waivers': {'compatibility': []},
+          'passed': false,
+          'problems': [
+            'example: $issue',
+            '  fingerprint: ${issue.fingerprint}',
+          ],
+        },
+      ]);
       await writeWaivers([
         {...entry, 'operation': issue.operation, 'message': issue.message}
           ..remove('fingerprint'),
@@ -199,9 +247,25 @@ accepted_breaks: accepted_breaks.json
       ]);
       expect(await project.checkCompatibility('release.json', issues), isFalse);
       await writeWaivers([entry]);
-      final result = await compat();
+      final result = await compat('reports/waived.json');
       expect(result.exitCode, 0, reason: '${result.stderr}');
       expect(result.stdout, contains('waived $issue'));
+      final waived = await readReport('reports/waived.json');
+      expect(waived['passed'], isTrue);
+      expect(waived['targets'][0]['waivers'], {
+        'compatibility': [entry],
+      });
+      expect(waived['targets'][0]['problems'], isEmpty);
+
+      final strict = ContractProject.parse(
+        '${await config.readAsString()}require_all_waiver_fields: true\n',
+        configPath: config.path,
+      ).single;
+      expect(await strict.checkCompatibility('release.json', issues), isFalse);
+      await writeWaivers([
+        {...entry, 'review': 'API-214', 'expires': '2999-12-31'},
+      ]);
+      expect(await strict.checkCompatibility('release.json', issues), isTrue);
 
       await candidate.writeAsString(
         encodeSnapshot(snapshot(['open', 'waitlisted', 'held'])),
@@ -269,10 +333,7 @@ targets:
       ]);
       await config.writeAsString(current);
       await dropped.delete();
-      final packages = (await Isolate.packageConfig)!.toFilePath();
-      final result = await Process.run(Platform.resolvedExecutable, [
-        '--packages=$packages',
-        File('bin/pg_dart_contract.dart').absolute.path,
+      final result = await runTool('pg_dart_contract', [
         '--target',
         'kept',
         'compat',
@@ -649,6 +710,88 @@ options:
     );
   });
 
+  test('API relations that roles can reach must be listed', () {
+    ContractProject project(String extra) => ContractProject.parse('''
+name: example
+api_schema: example
+caller_role: visitor
+coverage_file: gaps.json
+$extra
+''', configPath: 'pg_dart_contract.yaml').single;
+    final snapshot = contract({'type': 'string'})
+      ..['actors'] = ['visitor']
+      ..['apiRelations'] = {
+        'example.prices': {
+          'kind': 'view',
+          'access': {
+            'visitor': ['SELECT'],
+            'PUBLIC': ['SELECT', 'INSERT'],
+          },
+          'securityInvoker': true,
+        },
+        'example.internal': {
+          'kind': 'table',
+          'access': <String, Object?>{},
+          'rowSecurity': false,
+        },
+      };
+
+    expect(
+      () => project('').artifacts(snapshot),
+      throwsA(
+        isA<FormatException>()
+            .having(
+              (error) => error.message,
+              'message',
+              contains(
+                'example.prices is served by PostgREST to visitor (SELECT), '
+                'PUBLIC (SELECT, INSERT).',
+              ),
+            )
+            .having(
+              (error) => error.message,
+              'message',
+              isNot(contains('example.internal')),
+            ),
+      ),
+    );
+
+    final listed = project('exposed_relations: [example.prices]');
+    expect(listed.exposedRelations, {'example.prices'});
+    expect(
+      listed.artifacts(snapshot)[listed.snapshot],
+      contains('"example.prices"'),
+    );
+
+    for (final stale in ['example.internal', 'example.gone']) {
+      expect(
+        () =>
+            project('exposed_relations: [example.prices, $stale]')
+                .artifacts(snapshot),
+        throwsA(
+          isA<FormatException>().having(
+            (error) => error.message,
+            'message',
+            contains(
+              '$stale is listed in exposed_relations, but no API role can reach it',
+            ),
+          ),
+        ),
+      );
+    }
+
+    for (final invalid in ['prices', '[prices]', '[""]', '[example.a.b]']) {
+      expect(
+        () => project('exposed_relations: $invalid'),
+        throwsFormatException,
+        reason: 'Rejected exposed_relations $invalid',
+      );
+    }
+
+    final without = contract({'type': 'string'})..['actors'] = ['visitor'];
+    expect(project('').artifacts(without), isNotEmpty);
+  });
+
   test('targets add to shared options instead of replacing them', () {
     final [first, second, third] = ContractProject.parse('''
 api_schema: api
@@ -798,23 +941,59 @@ targets:
       await File.fromUri(directory.uri.resolve('test/unrelated.g.dart'))
           .writeAsString('// Generated by another tool. Do not edit.\n');
       await File.fromUri(directory.uri.resolve('test/empty.g.dart')).create();
-      final packages = File('.dart_tool/package_config.json').absolute.path;
-      final cli = File('bin/pg_dart_contract.dart').absolute.path;
       Future<ProcessResult> check([String? target]) =>
-          Process.run(Platform.resolvedExecutable, [
-            '--packages=$packages',
-            cli,
+          runTool('pg_dart_contract', [
             '--config',
             config.path,
             if (target != null) ...['--target', target],
             'check',
             '--offline',
+            '--report',
+            'report.json',
           ], workingDirectory: directory.path);
+      Future<Map<String, dynamic>> report() async =>
+          jsonDecode(await File('${directory.path}/report.json').readAsString())
+              as Map<String, dynamic>;
       final selected = await check('first');
       expect(selected.exitCode, 0, reason: selected.stderr as String);
+      final first = (await report())['targets'] as List;
+      expect(first.single['name'], 'first');
+      expect(first.single['snapshot'], {
+        'path': 'db/first.json',
+        'source': 'saved',
+        'sha256': sha256Text(
+          await File('${directory.path}/db/first.json').readAsString(),
+        ),
+      });
+      expect(first.single['artifacts'], {
+        'lib/generated/first_contract.g.dart': sha256Text(
+          await File('${directory.path}/lib/generated/first_contract.g.dart')
+              .readAsString(),
+        ),
+        'test/first_testing.g.dart': sha256Text(
+          await File('${directory.path}/test/first_testing.g.dart')
+              .readAsString(),
+        ),
+      });
+      expect(first.single['passed'], isTrue);
       final all = await check();
       expect(all.exitCode, 1);
       final errors = (all.stderr as String).replaceAll('\\', '/');
+      final failed = await report();
+      expect(failed['passed'], isFalse);
+      expect((failed['targets'] as List).map((target) => target['passed']), [
+        true,
+        true,
+      ]);
+      expect(
+        (failed['problems'] as List).map(
+          (problem) => (problem as String).replaceAll('\\', '/'),
+        ),
+        [
+          for (final name in obsolete.keys.toList()..sort())
+            'Orphaned pg_dart_contract artifact: $name',
+        ],
+      );
       for (final name in obsolete.keys) {
         expect(errors, contains('Orphaned pg_dart_contract artifact: $name'));
         final file = File.fromUri(directory.uri.resolve(name));
@@ -824,6 +1003,7 @@ targets:
       expect(errors, isNot(contains('second_testing.g.dart')));
       final clean = await check();
       expect(clean.exitCode, 0, reason: clean.stderr as String);
+      expect((await report())['passed'], isTrue);
     },
   );
 }

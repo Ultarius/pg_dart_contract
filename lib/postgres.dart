@@ -9,6 +9,8 @@ import 'src/behaviour.dart' show stateSnapshotSql;
 import 'src/disposable_database.dart';
 import 'src/failure_sites.dart';
 import 'src/fixture_projection.dart';
+import 'src/security_policy.dart' show searchPathProblems;
+import 'src/snapshot.dart' show privilegedRoleReasonsSql;
 
 export 'src/fixture_projection.dart' show FixtureProjection;
 
@@ -93,6 +95,18 @@ final class PostgresTestSession {
         'Expected one row to lock in $relation, got ${rows.length}',
       );
     }
+  }
+
+  /// Holds SHARE locks on [relations] until the supplied transaction completes.
+  /// Reads go on, and every insert, update and delete of those tables waits.
+  Future<void> lockTables(Iterable<String> relations) async {
+    if (db is! pg.TxSession) {
+      throw StateError('A table lock requires an open transaction');
+    }
+    final names = relations.map(_relation).toList();
+    if (names.isEmpty) throw ArgumentError('Supply the tables to lock');
+    await requireDisposable();
+    await db.execute('lock table ${names.join(', ')} in share mode');
   }
 
   /// Reads one SQL value. A caller-owned writable transaction requires the
